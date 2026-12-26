@@ -142,3 +142,125 @@ hash.)
 
 **Verified by.** `dotnet test -c Release` → **22 passed, 0 failed, 0 skipped** (local, 2026-12-25, .NET SDK
 10.0.404). `dotnet build` clean.
+
+---
+
+## Slice 1 — Core combat: HP, cooldowns, melee, death    (2026-12-25, green & reviewed)
+
+**Summary.** Grew the near-empty harness into the §4 tick loop for melee combat: sticky targeting,
+advance-to-range movement, flat-damage melee via `pendingDamage` against an implicit tick-start HP
+snapshot, integer cooldowns, a death phase resolving simultaneous (mutual) kills, §11 win/lose/draw +
+surviving-enemy-count `PlayerLifeDamage`, and a full `BattleResult` with per-unit `UnitFate`s. The
+per-unit hash layout is extended to `{x, y, hp, cooldown, targetSlot, alive}` and the first battle-result
+golden hashes are pinned. All 5 determinism gates + the invariant fuzz are green on the real combat sim.
+
+**Files added / changed.**
+- library (`src/Autobattler.Battle/`):
+  - `Types.cs` — rewritten to the §10 contract shapes combat touches: `AttackKind`/`MovementModel`/
+    `TargetingRule` enums; per-unit `UnitStats(MaxHp, Atk, CooldownTicks, Range, Speed, Attack,
+    ProjectileSpeed, SplashRadius)`; `UnitSpec(SlotIndex, Team, Pos, Archetype, Level, Stats)`;
+    `BattleParams(TickHz, MaxTicks, SuddenDeathTick, ArenaW, ArenaH, UnitCeiling, Movement, Targeting,
+    RetargetEveryTicks)`; `BattleOutcome` enum; `UnitFate(SlotIndex, Survived, RemainingHp, Kills)`;
+    `BattleResult(Outcome, TicksElapsed, UnitFates, PlayerLifeDamage, FinalStateHash)`. `BattleSetup`
+    keeps the `CosmeticDrawsPerTick` test knob.
+  - `Vec2.cs` — added `AdvanceToRange(target, speed, range)` (Free2D advance that stops at range, zero-
+    distance guarded) alongside the existing `StepToward`.
+  - `BattleSim.cs` — rewrote `Resolve` as the §4 loop (retarget → move → attack → [projectile: Slice 2] →
+    death → end-check). Added internal `ResolveWithState` returning the final SoA `SimState` (for the
+    no-NaN fuzz + hash tests); double-buffered positions (no per-tick alloc); extended the canonical
+    `Hash` signature/layout; `DecideOutcome` + `CeilDiv` + placeholder `LifeCap`/`LifeDivisor` constants.
+- cli (`src/Autobattler.Battle.Cli/`): `Scenarios.cs` — `MakeSetup` now builds a melee archetype
+  (`UnitStats` hp 100 / atk 12 / cd 10 / range 1.5 / speed 0.5) and the full `BattleParams`, so the gates
+  exercise real combat. `Program.cs` unchanged (still prints `FinalStateHash`).
+- tests (`tests/Autobattler.Battle.Tests/`):
+  - `HashTests.cs` — rewritten to the new layout (hp/cooldown/targetSlot/alive changes each flip the hash;
+    team is no longer hashed per spec §3).
+  - `CombatTests.cs` (new) — the behavioral scenarios (below).
+  - `InvariantFuzzTests.cs` (new) — the no-NaN / always-terminates / no-crash fuzz.
+  - `GoldenHashTests.cs` (new) — the pinned goldens.
+
+**Types & public API added / changed.** As above. The input-contract types (`UnitStats`, `UnitSpec`,
+`BattleParams`) are at their full §10 shape now so later slices add behaviour, not type migrations. Fields
+not yet consumed are carried with comments: `SuddenDeathTick`/`UnitCeiling` → Slice 5; `Movement` → Slice 4;
+`ProjectileSpeed`/`SplashRadius` + `AttackKind.Projectile` → Slice 2. `BattleResult.StructureFates` and
+`BattleSetup.Structures` are intentionally NOT added yet (structures are a cohesive Slice 3 subsystem).
+
+**Tests added.** (37 total pass, up from 22.)
+- `CombatTests.OneVsOne_ExactWinner_Hp_And_Tick` — A(atk30) vs B(atk20), both 100hp/cd5 in range →
+  **TeamAWin, TicksElapsed 16, A survives at exactly 20 hp with 1 kill, B dead (0 hp, 0 kills)**.
+- `CombatTests.MutualKill_BothDie_OrderIndependent` — both 30hp/30atk fire tick 0 → **Draw, TicksElapsed 1,
+  both dead, each credited 1 kill** (simultaneity, order-independent).
+- `CombatTests.CooldownTiming_FiresEveryFiveTicks` (theory) — cd5 attacker (atk10) vs harmless defender:
+  maxTicks {1,6,11} → defender hp **{990, 980, 970}**, proving fires on ticks 0, 5, 10.
+- `CombatTests.Outcome_PlayerUnitsWiped_IsLoss_WithLifeDamage` — fragile A dies tick 0, B survives at 95 →
+  **TeamBWin, PlayerLifeDamage 1**.
+- `CombatTests.Outcome_Timeout_BothAlive_EqualFraction_IsDraw` — no damage, timeout → **Draw** (both 100hp).
+- `CombatTests.Outcome_Timeout_DecidedByHpFraction_PlayerLoses` — only B deals damage, nobody dies →
+  **TeamBWin by HP fraction, A at 970, PlayerLifeDamage 1**.
+- `CombatTests.LifeDamage_ScalesWithSurvivingEnemyCount` — 1 player unit vs 6 enemies → **PlayerLifeDamage
+  3** = min(20, ceil(6/2)).
+- `InvariantFuzzTests.RandomRosters_NoNaN_AlwaysTerminate_NoCrash` — 400 random melee rosters (2–12 units,
+  incl. single-team/lopsided): no crash, finite positions (no NaN/Inf), `TicksElapsed ∈ [0, MaxTicks]`,
+  well-formed 64-hex hash, and in-process reproducible.
+- `GoldenHashTests.{OneVsOne,MutualKill}_GoldenHash_Stable` — the pinned goldens below.
+- `HashTests` — 8 cases for the new per-unit layout.
+
+**Determinism & hashes.** All 5 gates + the invariant fuzz green on the combat sim. **Hash byte layout
+changed** (Slice 0 → Slice 1): per unit now `{ x.Bits i64 LE, y.Bits i64 LE, hp i64 LE, cooldown i32 LE,
+targetSlot i32 LE, alive u8 }`, then `sim.State i64 LE, sim.Stream i64 LE, tick i32 LE` — SHA-256, lower-hex.
+**Team is no longer part of the hash** (spec §3 omits it; it is immutable input, reflected via targeting /
+positions). **First battle-result goldens pinned** (justification: Slice 1 introduces real melee combat and
+the extended layout, so these are new baselines, not a change to a prior value — Slice 0 pinned none):
+- 1v1 scenario → `bb3a4ae1ca8269436e25c6c18333079793f4948f83f49c13e8b229f4d25991fc`
+- mutual-kill scenario → `de642bca372cf0c283d4110964545c05fda9c9e0e298b15836898da05d3ca17a`
+
+The Pcg32 KAT (seed 42 / seq 54) is unchanged. These goldens still include the placeholder movement
+jitter's contribution and **will be re-pinned in Slice 4** when the jitter is removed.
+
+**Decisions & deviations.**
+- **Sticky targeting reading (spec §7, no leash param in §10).** Retarget when the current target is gone
+  (dead / wrong team / unset) **immediately**, else only on the `RetargetEveryTicks` cadence; on retarget
+  pick the nearest living enemy by squared distance, tiebreak ascending `SlotIndex`. The "leash radius" in
+  §7 is not parameterized in the §10 `BattleParams`, so it is subsumed by periodic nearest re-evaluation;
+  flagged for a possible `LeashRadius` param if truer stickiness is wanted.
+- **Movement advance-to-range** (`Vec2.AdvanceToRange`) replaces Slice 0's overshooting `StepToward` for
+  unit movement — units stop at `range` and hold when already within it (spec §6 "stop at range"). The
+  `IMovementStrategy` *interface extraction* remains Slice 4; this is just the Free2D behaviour combat needs.
+- **Flat damage in Slice 1** — no sim-stream variance/crit yet (ruleset placeholder), so the **placeholder
+  movement jitter stays** as the sim-stream consumer (gate 5), exactly as Slice 0 flagged. Jitter now only
+  applies to living units.
+- **Kill attribution (spec-silent).** On death, credit the kill to the lowest-`SlotIndex` attacker that
+  dealt >0 damage to the victim that lethal tick. Deterministic; any rule is defensible under same-tick
+  simultaneity.
+- **`PlayerLifeDamage` / "the player" = team A** (team 0). Loss (TeamBWin) → `min(LifeCap=20,
+  ceil(survivingEnemyCount / Divisor=2))`; win → 0; **Draw → 0** (spec §11 defines only win/loss; draw-0 is a
+  placeholder). `LifeCap`/`LifeDivisor` are tunable placeholder constants per §11 and gate nothing.
+- **`TicksElapsed` convention.** Battle decided during tick index `t` (end-check after the death phase) ⇒
+  `TicksElapsed = t + 1`; a full run ⇒ `MaxTicks`.
+- **`UnitFate.RemainingHp`** is clamped at 0 for the dead (raw, possibly-negative hp is still what the hash
+  sees — deterministic either way).
+- **Units loaded in ascending `SlotIndex`** via a defensive `Array.Sort` (inputs are already sorted, so it
+  is a no-op in practice); SoA index == ascending-SlotIndex position. Assumes unique `SlotIndex` (spec §5).
+
+**Gotchas.**
+- The hash drops `team` — the Slice 0 `HashTests.TeamChange_DifferentHash` had to go; don't "restore" it.
+- Behavioral tests place units already within range **with margin** so the jitter/separation can't perturb
+  the combat math — only cooldowns + flat damage drive the exact HP/tick assertions. Keep new scenarios in
+  range if you want exact asserts while the jitter is still present (until Slice 4).
+- `hp` is the implicit tick-start snapshot because it is only ever written in the death phase — don't add a
+  mid-tick `hp` write or you break same-tick simultaneity.
+- Cooldown: init 0 (fires on tick 0 in range); set to `CooldownTicks` on fire; decremented at tick end for
+  the living (stays ≤0 while out of range, so a unit fires immediately on arrival) ⇒ fires on ticks 0, C, 2C…
+
+**For the next slice (Slice 2 — ranged + projectiles + AoE).**
+- Implement the `AttackKind.Projectile` branch in the attack phase: spawn a projectile (new SoA: origin,
+  target slot, damage, arrivalTick) with `arrivalTick = ceil(distance / projectileSpeed / dt)`; add the
+  **projectile-resolve phase (step 4)** applying `pendingDamage` on arrival (point or AoE via `SplashRadius`).
+- Orphan rules (spec §8): target dead before arrival ⇒ **fizzle**; **dead shooter's shot still lands**.
+- AoE iterates affected enemies by ascending `SlotIndex`; assert **edge-of-radius** inclusion/exclusion.
+- Extending the hash for projectile state (if hashed) is a deliberate re-pin — justify in the PR.
+- The movement jitter is STILL here (removed in Slice 4); keep exact-assert scenarios in range.
+
+**Verified by.** `dotnet build -c Release` clean (0 warnings). `dotnet test -c Release` → **37 passed, 0
+failed, 0 skipped** (local, 2026-12-25). CLI fresh-process reproducibility spot-checked: seed 7 → identical
+hash twice, seed 8 differs, `--kat` unchanged.

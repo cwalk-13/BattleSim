@@ -13,14 +13,19 @@ the meta game, the roster→battle seam, and rendering are **out of scope** and 
 
 ## Current status — read first
 
-- **Slice 0 (bootstrap + determinism harness) is scaffolded and green.** Solution `BattleSim.slnx` (the
-  .NET 10 XML solution format), library `src/Autobattler.Battle`, a minimal runner
-  `src/Autobattler.Battle.Cli`, xUnit tests `tests/Autobattler.Battle.Tests`, and GitHub Actions CI
-  (`.github/workflows/ci.yml`). `dotnet build` / `dotnet test` are clean; all 5 determinism gates pass.
-- **The sim is still NEAR-EMPTY** — the spike skeleton only (advance-to-nearest + capped separation, two
-  PRNG streams, the canonical little-endian hash, and the placeholder movement jitter). Real combat
-  (HP/cooldowns/attacks/projectiles/AoE/death, structures, `Free2D`, sticky targeting, sudden-death, the
-  spatial grid) is **Slice 1 onward** and not built yet.
+- **Slices 0–1 are built, green & reviewed.** Solution `BattleSim.slnx` (the .NET 10 XML solution format),
+  library `src/Autobattler.Battle`, a minimal runner `src/Autobattler.Battle.Cli`, xUnit tests
+  `tests/Autobattler.Battle.Tests`, and GitHub Actions CI (`.github/workflows/ci.yml`). `dotnet build` /
+  `dotnet test` are clean (37 tests); all 5 determinism gates + the invariant fuzz pass.
+- **Slice 1 landed real melee combat** — the §4 tick loop (retarget → move → attack → death → end-check):
+  per-unit `UnitStats`, sticky targeting, advance-to-range `Free2D` movement, flat-damage melee via
+  `pendingDamage` + tick-start HP snapshot, integer cooldowns, a death phase that resolves mutual kills,
+  §11 win/lose/draw + `PlayerLifeDamage`, and `BattleResult` with `UnitFate`s. The per-unit hash layout is
+  `{x, y, hp, cooldown, targetSlot, alive}`; the first battle-result goldens are pinned (see `GoldenHashTests`).
+- **Still NOT built (next slices):** ranged/projectiles/AoE (**Slice 2**), structures/towers/castle
+  (**Slice 3**), the `IMovementStrategy` interface extraction + jitter removal (**Slice 4**), and the
+  spatial grid + sudden-death ramp + `UnitCeiling` + full CLI (**Slice 5**). The **placeholder movement
+  jitter is still present** (it is the sim-stream consumer until combat variance lands; remove in Slice 4).
 - **Engine kernel copied in.** `src/Autobattler.Battle/Pcg32.cs` is a **verbatim copy** of the engine's
   `src/TabletopEngine.Core/Rng.cs` (only the namespace changed — copied, never referenced). The KAT
   matches the engine: `Pcg32Tests.MatchesEngineRng` compares it against a pristine copy of the engine

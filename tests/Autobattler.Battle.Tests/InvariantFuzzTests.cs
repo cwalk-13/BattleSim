@@ -1,0 +1,77 @@
+using System.Collections.Immutable;
+using Autobattler.Battle;
+
+namespace Autobattler.Battle.Tests;
+
+/// <summary>
+/// Invariant fuzz (spec §3 / §12): over many random small rosters — including lopsided / single-team
+/// compositions — resolving must never crash, never let a <c>NaN</c>/<c>Inf</c> enter state, and always
+/// terminate within the hard cap. Inputs are generated with <see cref="Pcg32"/> (never
+/// <see cref="System.Random"/>) so the fuzz corpus itself is reproducible.
+/// </summary>
+public class InvariantFuzzTests
+{
+    [Fact]
+    public void RandomRosters_NoNaN_AlwaysTerminate_NoCrash()
+    {
+        const int arena = 50;
+        for (int s = 0; s < 400; s++)
+        {
+            var rng = Pcg32.Seed((ulong)(50_000 + s), 11);
+            int n = 2 + Below(ref rng, 11);                // 2..12 units
+            int maxTicks = 40 + Below(ref rng, 200);       // 40..239
+
+            var units = ImmutableArray.CreateBuilder<UnitSpec>(n);
+            for (int i = 0; i < n; i++)
+            {
+                int team = Below(ref rng, 2);
+                long hp  = 1 + Below(ref rng, 200);
+                long atk = Below(ref rng, 51);             // 0..50 (0 = harmless)
+                int cd   = 1 + Below(ref rng, 20);
+                var stats = new UnitStats(
+                    hp, atk, cd,
+                    Range: new Fx(0.5 + Unit(ref rng) * 4.5),
+                    Speed: new Fx(0.1 + Unit(ref rng) * 1.4),
+                    Attack: AttackKind.Melee, ProjectileSpeed: new Fx(0), SplashRadius: new Fx(0));
+                var pos = new Vec2(new Fx(Unit(ref rng) * arena), new Fx(Unit(ref rng) * arena));
+                units.Add(new UnitSpec(i, team, pos, "fuzz", 1, stats));
+            }
+
+            var p = new BattleParams(
+                TickHz: 20, MaxTicks: maxTicks, SuddenDeathTick: 600,
+                ArenaW: new Fx(arena), ArenaH: new Fx(arena), UnitCeiling: 200,
+                Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5);
+
+            var setup = new BattleSetup((ulong)(777 + s), "fuzz", units.MoveToImmutable(), p);
+
+            var (result, state) = BattleSim.ResolveWithState(setup);
+
+            // always terminates within the hard cap
+            Assert.InRange(result.TicksElapsed, 0, maxTicks);
+            // no NaN / Inf ever entered state
+            foreach (var v in state.Pos)
+            {
+                Assert.True(double.IsFinite(v.X.V), $"seed {s}: NaN/Inf X");
+                Assert.True(double.IsFinite(v.Y.V), $"seed {s}: NaN/Inf Y");
+            }
+            // hash is a well-formed digest
+            Assert.Matches("^[0-9a-f]{64}$", result.FinalStateHash);
+            // reproducible: same setup → same hash
+            Assert.Equal(result.FinalStateHash, BattleSim.Resolve(setup).FinalStateHash);
+        }
+    }
+
+    private static int Below(ref RngState s, uint bound)
+    {
+        var (ns, v) = Pcg32.NextBelow(s, bound);
+        s = ns;
+        return (int)v;
+    }
+
+    private static double Unit(ref RngState s)       // uniform in [0,1)
+    {
+        var (ns, v) = Pcg32.Next(s);
+        s = ns;
+        return v / 4294967296.0;
+    }
+}
