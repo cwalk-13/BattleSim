@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Autobattler.Battle.Cli/Autobattler.Battle.Cli.csproj" />
+    <Project Path="src/Autobattler.Battle/Autobattler.Battle.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Autobattler.Battle.Tests/Autobattler.Battle.Tests.csproj" />
+  </Folder>
+</Solution>
