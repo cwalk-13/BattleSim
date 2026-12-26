@@ -26,6 +26,8 @@ the meta game, the roster→battle seam, and rendering are **out of scope** and 
   matches the engine: `Pcg32Tests.MatchesEngineRng` compares it against a pristine copy of the engine
   file kept as a test oracle. If the engine's `Rng.cs` ever changes, **re-copy** `Pcg32.cs` and the
   oracle — don't hand-edit them.
+- **Per-slice history lives in `docs/build-log.md`** — each completed slice appends what it changed, decided,
+  and flagged for the next agent. Read it next to this status before starting a slice.
 
 ## The docs — what to read when
 
@@ -33,6 +35,7 @@ the meta game, the roster→battle seam, and rendering are **out of scope** and 
 | --- | --- |
 | `docs/battlesim-spec.md` | The build contract (v1.1): types, determinism rules, loop order, outcome rules. **The authority.** |
 | `docs/battlesim-build-plan.md` | The slice-by-slice plan: deliverables, tests, definition of done. |
+| `docs/build-log.md` | The running per-slice history — what each completed slice actually changed, decided, and flagged. Read it after the spec + plan to see where the last slice left off; append an entry when a slice lands (see Workflow). |
 | `docs/battlesim-spike-code.md` | The proven skeleton to start Slice 0 from. A clean starting point, not the exact throwaway bytes. |
 | `docs/autobattler-background.md` | The "why" (architecture rationale). Background; not required to build. |
 
@@ -75,6 +78,14 @@ Each rule below, if violated, silently corrupts the hash:
   themselves. This holds even when a slice's tests and gates are all green.
 - **One slice per Claude Code session** (per the build plan). Don't start the next slice until the current
   one's tests are green *and* reviewed.
+- **When a slice lands, append to the build log.** Once a slice's behavioral tests, the 5 gates, and the
+  invariant fuzz are green *and* reviewed, add a dated entry to `docs/build-log.md` *before the session ends* —
+  the next slice's agent reads it to pick up where you left off. **Append; never rewrite a past entry.** Capture
+  at least: what the slice built; files and public types/API added or changed; tests added and their key
+  asserted outcomes; any golden-hash (re-)pin with its one-line justification, the new value, and any
+  hash-layout change; decisions and deviations from the spec/plan (and why); placeholders/TODOs the next slice
+  must remove (e.g. the movement jitter); gotchas that cost time; and what the next slice should do first or
+  watch for. The file header carries the entry template — follow it so every slice is documented alike.
 - **The 5 determinism gates are permanent regression tests** run on every slice — never rewritten per slice:
   (1) same setup → one hash over ≥2000 in-process runs; (2) fresh-*process* reproducibility;
   (3) fuzz ≥500 setups ×2 — each pair identical and the set highly distinct; (4) cosmetic-stream separation;

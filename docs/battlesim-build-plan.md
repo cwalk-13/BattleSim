@@ -6,7 +6,10 @@ seam/meta spec); pointers at the end.
 
 **How to run it:** one Claude Code session per slice. A slice is complete only when its tests are green *and*
 you've reviewed them. Don't start the next slice until the current one's gates pass. Keep the spec + background
-docs in the Project (or repo `docs/`) so each session has context.
+docs in the Project (or repo `docs/`) so each session has context. **When a slice is complete, append a dated
+entry to `docs/build-log.md`** — what changed, decisions and any spec/plan deviations, any golden-hash re-pin,
+placeholders to remove, and what the next slice needs — *before ending the session*. It is the running hand-off
+record so each session starts with the previous one's context; append, never rewrite past entries.
 
 ## Testing philosophy (applies to every slice)
 
@@ -157,6 +160,8 @@ behavior on units/structures.
 - **No-`NaN` / always-terminates** fuzz green across lopsided and structure-only compositions.
 - **`Pcg32` KAT** matches the engine's generator.
 - A headless **`resolve` CLI** (BattleSetup JSON → BattleResult JSON) exists.
+- **`docs/build-log.md`** carries a dated entry for every completed slice — changes, decisions, golden-hash
+  re-pins, and hand-off notes — so the build history is documented and auditable end to end.
 - Rendering is **explicitly out** (a later, separate phase that consumes `ResolveTraced` and never feeds the sim).
 
 ## Out of scope here (separate plan + separate spec)
