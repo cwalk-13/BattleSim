@@ -41,18 +41,44 @@ public static class BattleSim
     // silent-corruption risk and the cost of hoisting is nil. Minimal repro + full bisection:
     // repro/dotnet10-jit-ctor-arg-corruption/ and docs/build-log.md ("Fx v2" entry).
     // FUTURE META / SEAM CODE: keep arithmetic out of ctor/method args in tiered hot loops — hoist first.
-    public static BattleResult Resolve(BattleSetup setup) => ResolveWithState(setup).Result;
+    public static BattleResult Resolve(BattleSetup setup) => ResolveWithState(setup, GridMode.Auto).Result;
 
     /// <summary>Resolve and also hand back the final SoA state — used by the no-NaN invariant fuzz and hash tests.</summary>
     internal static (BattleResult Result, SimState State) ResolveWithState(BattleSetup setup)
+        => ResolveWithState(setup, GridMode.Auto);
+
+    // Slice-5 spatial-grid selection. Auto turns the grid on above the spec's ~100-unit crossover; the
+    // equivalence test forces each path to prove byte-identity on one setup. Nearest-enemy targeting stays
+    // O(n²) in every mode (agreed scope); the grid accelerates only the separation + AoE radius queries.
+    internal enum GridMode { Auto, ForceNaive, ForceGrid }
+    private const int GridThreshold = 100;
+
+    // Sudden-death ramp rate (spec §9/§11): basis points of MaxHp per tick INTO sudden death (2%/tick),
+    // escalating linearly and capped at 100%/tick — so even tanky crowds are forced to a decision within a
+    // few dozen ticks of SuddenDeathTick, well before the MaxTicks hard cap.
+    private const long RampBpPerTick = 200;
+
+    /// <summary>Resolve with an explicit grid mode (Slice-5; internal). <c>GridEquivalenceTests</c> forces
+    /// <see cref="GridMode.ForceNaive"/> and <see cref="GridMode.ForceGrid"/> on one setup and asserts a
+    /// byte-identical <c>FinalStateHash</c> — the grid is a performance change only.</summary>
+    internal static (BattleResult Result, SimState State) ResolveWithState(BattleSetup setup, GridMode mode)
     {
         var p = setup.Params;
-        int n = setup.Units.Length;
+        int requested = setup.Units.Length;
 
-        // Load the unit SoA in ascending SlotIndex order (defensive sort; input is normally already sorted).
-        // SlotIndex is the canonical identity; the SoA index after sorting == ascending-SlotIndex position.
-        var order = new int[n];
-        for (int i = 0; i < n; i++) order[i] = i;
+        // UnitCeiling enforcement (spec §9): the sim defensively caps the roster at UnitCeiling. The
+        // orchestrator normally keeps the field within the ceiling; if a setup still exceeds it we keep the
+        // LOWEST-SlotIndex UnitCeiling units (deterministic) and omit the rest. All v1 setups are ≤ 200 = the
+        // ceiling, so this is a no-op for them and their hashes are unchanged. (Pre-allocating the SoA to the
+        // full ceiling for spawn headroom is a Slice-6 concern; here we size to the effective count.)
+        int ceiling = p.UnitCeiling > 0 ? p.UnitCeiling : requested;
+        int n = Math.Min(requested, ceiling);
+
+        // Sort ALL requested units by ascending SlotIndex (defensive; input is normally already sorted), then
+        // load the first n — the lowest SlotIndices. SlotIndex is the canonical identity; the SoA index after
+        // sorting == ascending-SlotIndex position.
+        var order = new int[requested];
+        for (int i = 0; i < requested; i++) order[i] = i;
         Array.Sort(order, (a, b) => setup.Units[a].SlotIndex.CompareTo(setup.Units[b].SlotIndex));
 
         var pos        = new Vec2[n];
@@ -135,6 +161,14 @@ public static class BattleSim
         var arena   = new ArenaBounds(p.ArenaW, p.ArenaH);
         int variance = p.DamageVariancePct;
 
+        // Slice-5 spatial grid (spec §9): accelerates the per-tick separation + AoE radius queries at scale,
+        // byte-identical to the naive O(n²) reference (see SpatialGrid / GridEquivalenceTests). Allocated once
+        // per resolve (never per tick) and reused; a single scratch buffer serves both queries (sequential
+        // phases). Off below the crossover (or ForceNaive) ⇒ the strategy/AoE fall back to the O(n²) scan.
+        bool useGrid = n > 0 && (mode == GridMode.ForceGrid || (mode == GridMode.Auto && n > GridThreshold));
+        SpatialGrid? grid = useGrid ? new SpatialGrid(n) : null;
+        int[]? gridScratch = useGrid ? new int[n] : null;
+
         int elapsed = p.MaxTicks;
         for (int tick = 0; tick < p.MaxTicks; tick++)
         {
@@ -166,7 +200,10 @@ public static class BattleSim
             // snapshot, write `next`, then swap (order-independent). The strategy jitter that was the
             // placeholder sim-stream consumer in Slices 0–3 is gone — combat damage variance drives the sim
             // stream now (phase 3), so Free2D's output is a pure function of state.
-            var ctx = new MoveContext(pos, team, alive, sPos, sRadius, sAlive, arena);
+            // Build the separation grid over the tick-start snapshot (the positions `pos` the ctx wraps) when
+            // enabled; the strategy's separation query reads it. Rebuilt each tick (holds no cross-tick state).
+            if (grid is not null) grid.Build(pos, alive, n, p.ArenaW, p.ArenaH);
+            var ctx = new MoveContext(pos, team, alive, sPos, sRadius, sAlive, arena, grid, gridScratch);
             for (int i = 0; i < n; i++)
             {
                 if (!alive[i]) { next[i] = pos[i]; continue; }
@@ -283,6 +320,9 @@ public static class BattleSim
             // 4 — PROJECTILE RESOLVE (spec §8): on the arrival tick apply damage (point, or AoE within
             // SplashRadius to enemies of the SHOOTER, ascending SlotIndex). Orphan (target dead) ⇒ fizzle;
             // a dead shooter's shot still lands (shooter team/splash read from immutable stats, never alive[]).
+            // The AoE unit query uses the grid (rebuilt lazily over the POST-move positions, once per tick on
+            // the first splash) when enabled; without a splash projectile this tick there is no rebuild.
+            bool aoeGridBuilt = false;
             for (int q = 0; q < projectiles.Count; q++)
             {
                 var pr = projectiles[q];
@@ -315,19 +355,68 @@ public static class BattleSim
                     // AoE (spec §8): homing lands on the target; damage all enemies of the SHOOTER within
                     // SplashRadius — enemy UNITS then enemy STRUCTURES, each ascending SlotIndex.
                     Vec2 center = pr.TargetStructure ? sPos[pr.Target] : pos[pr.Target];
-                    for (int e = 0; e < n; e++)
+                    if (grid is not null && gridScratch is not null)
                     {
-                        if (!alive[e] || team[e] == st) continue;
-                        if (!WithinRadius(center, pos[e], splash)) continue;
-                        pending[e] += pr.Damage;
-                        if (credits && pr.Damage > 0 && killer[e] < 0) killer[e] = pr.Shooter;
+                        if (!aoeGridBuilt) { grid.Build(pos, alive, n, p.ArenaW, p.ArenaH); aoeGridBuilt = true; }
+                        int cnt = grid.Query(center, splash, gridScratch);   // candidate superset, ascending SlotIndex
+                        for (int qi = 0; qi < cnt; qi++)
+                        {
+                            int e = gridScratch[qi];
+                            if (!alive[e] || team[e] == st) continue;
+                            if (!WithinRadius(center, pos[e], splash)) continue;
+                            pending[e] += pr.Damage;
+                            if (credits && pr.Damage > 0 && killer[e] < 0) killer[e] = pr.Shooter;
+                        }
                     }
-                    for (int es = 0; es < m; es++)
+                    else
+                    {
+                        for (int e = 0; e < n; e++)
+                        {
+                            if (!alive[e] || team[e] == st) continue;
+                            if (!WithinRadius(center, pos[e], splash)) continue;
+                            pending[e] += pr.Damage;
+                            if (credits && pr.Damage > 0 && killer[e] < 0) killer[e] = pr.Shooter;
+                        }
+                    }
+                    for (int es = 0; es < m; es++)                            // structures stay naive (m is small)
                     {
                         if (!sAlive[es] || sInvuln[es] || sTeam[es] == st) continue;   // invulnerable structures take no splash
                         if (!WithinRadius(center, sPos[es], splash)) continue;
                         sPending[es] += pr.Damage;
                     }
+                }
+            }
+
+            // Compact the in-flight projectile list (Slice-5 fix): drop resolved (Active == false) shots,
+            // keeping the still-in-flight ones in their RELATIVE order — so future-tick resolution order, and
+            // thus the hash, is byte-unchanged (projectiles themselves are not hashed, but their resolution
+            // order drives pending/kill credit which are). Bounds the list over a long ranged battle (it used
+            // to grow unbounded: resolved shots were only flagged, never removed → per-tick reallocs). The
+            // write-back + RemoveRange shift in place (no per-tick allocation once capacity settles).
+            if (projectiles.Count > 0)
+            {
+                int w = 0;
+                for (int q = 0; q < projectiles.Count; q++)
+                    if (projectiles[q].Active) projectiles[w++] = projectiles[q];
+                if (w < projectiles.Count) projectiles.RemoveRange(w, projectiles.Count - w);
+            }
+
+            // 5a — SUDDEN-DEATH RAMP (spec §9/§11): from SuddenDeathTick on, every living MOBILE unit — both
+            // sides; never the Capital/towers — takes an escalating fraction of its MaxHp as pending damage,
+            // forcing the wave to a decision before the MaxTicks hard cap. Tick k into sudden death deals
+            // min(100%, k · RampBpPerTick) of MaxHp, floored at 1 so even a 1-HP unit dies ⇒ guaranteed
+            // termination. Environmental ⇒ no kill credit; applied via `pending`, resolved by the death phase.
+            if (tick >= p.SuddenDeathTick)
+            {
+                int over = tick - p.SuddenDeathTick + 1;                 // 1,2,3,… ticks into sudden death (hoisted)
+                long bp  = (long)over * RampBpPerTick;
+                if (bp > 10000) bp = 10000;                              // cap at 100% MaxHp/tick
+                for (int i = 0; i < n; i++)
+                {
+                    if (!alive[i]) continue;
+                    long r = (long)((Int128)stats[i].MaxHp * bp / 10000);
+                    if (r < 1) r = 1;                                    // always make progress ⇒ termination
+                    pending[i] += r;
                 }
             }
 
