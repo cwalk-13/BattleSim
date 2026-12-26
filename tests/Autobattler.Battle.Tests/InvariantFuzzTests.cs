@@ -97,6 +97,88 @@ public class InvariantFuzzTests
         }
     }
 
+    // Scale fuzz (spec §9 / build plan): at the 200-unit ceiling — so the spatial grid is engaged (Auto > 100)
+    // — including LOPSIDED (one-team) and STRUCTURE-ONLY (no mobile units) compositions, resolving must still
+    // never crash, never admit a NaN/Inf, always terminate within the hard cap, and stay reproducible. The
+    // sudden-death ramp (kept low here) guarantees termination of otherwise-stalemated crowds.
+    [Fact]
+    public void Scale_200Units_Lopsided_StructureOnly_NoNaN_Terminate_Reproducible()
+    {
+        const int arena = 120;
+        for (int s = 0; s < 30; s++)
+        {
+            var rng = Pcg32.Seed((ulong)(60_000 + s), 11);
+            int shape = s % 3;                             // 0 = two-sided, 1 = lopsided, 2 = structure-only
+            int n = shape == 2 ? 0 : 150 + Below(ref rng, 70);   // 150..219 ⇒ past the ceiling sometimes (capped to 200)
+            int maxTicks = 200 + Below(ref rng, 200);      // 200..399
+            int suddenDeath = 80 + Below(ref rng, 60);     // ramp bites well before the cap
+
+            var units = ImmutableArray.CreateBuilder<UnitSpec>(n);
+            for (int i = 0; i < n; i++)
+            {
+                int team = shape == 1 ? 0 : Below(ref rng, 2);   // lopsided ⇒ all team 0 (no attackers)
+                long hp  = 1 + Below(ref rng, 200);
+                long atk = Below(ref rng, 40);
+                int cd   = 1 + Below(ref rng, 15);
+                bool ranged = Below(ref rng, 3) == 0;
+                bool splash = ranged && Below(ref rng, 2) == 1;
+                var stats = new UnitStats(
+                    hp, atk, cd,
+                    Range: Fx.FromDouble(ranged ? 6.0 + Unit(ref rng) * 18.0 : 0.5 + Unit(ref rng) * 3.0),
+                    Speed: Fx.FromDouble(0.2 + Unit(ref rng) * 1.3),
+                    Attack: ranged ? AttackKind.Projectile : AttackKind.Melee,
+                    ProjectileSpeed: Fx.FromDouble(ranged ? 2.0 + Unit(ref rng) * 40.0 : 0.0),
+                    SplashRadius: Fx.FromDouble(splash ? 1.0 + Unit(ref rng) * 6.0 : 0.0));
+                var pos = new Vec2(Fx.FromDouble(Unit(ref rng) * arena), Fx.FromDouble(Unit(ref rng) * arena));
+                units.Add(new UnitSpec(i, team, pos, "scale", 1, stats));
+            }
+
+            var structs = ImmutableArray.CreateBuilder<StructureSpec>();
+            // a defender Capital most of the time (so attackers advance + breach under the grid at scale)
+            if (Below(ref rng, 4) != 0)
+            {
+                var capPos = new Vec2(Fx.FromDouble(Unit(ref rng) * arena), Fx.FromDouble(Unit(ref rng) * arena));
+                structs.Add(new StructureSpec(0, 0, capPos, Fx.FromDouble(2.0 + Unit(ref rng) * 3.0), 100, true, null));
+            }
+            int towers = Below(ref rng, 4);
+            for (int t = 0; t < towers; t++)
+            {
+                int si = structs.Count;
+                int sTeam = Below(ref rng, 2);
+                bool armed = Below(ref rng, 2) == 1;
+                UnitStats? weapon = armed
+                    ? new UnitStats(1, 1 + Below(ref rng, 25), 1 + Below(ref rng, 12),
+                        Fx.FromDouble(4.0 + Unit(ref rng) * 20.0), Fx.Zero,
+                        Below(ref rng, 2) == 1 ? AttackKind.Projectile : AttackKind.Melee,
+                        Fx.FromDouble(2.0 + Unit(ref rng) * 40.0), Fx.FromDouble(Unit(ref rng) * 5.0))
+                    : null;
+                var sPos = new Vec2(Fx.FromDouble(Unit(ref rng) * arena), Fx.FromDouble(Unit(ref rng) * arena));
+                structs.Add(new StructureSpec(si, sTeam, sPos, Fx.FromDouble(0.5 + Unit(ref rng) * 3.0),
+                                              1 + Below(ref rng, 500), false, weapon, Below(ref rng, 5) == 0));
+            }
+
+            int variancePct = Below(ref rng, 41);
+            var p = new BattleParams(
+                TickHz: 20, MaxTicks: maxTicks, SuddenDeathTick: suddenDeath,
+                ArenaW: Fx.FromDouble(arena), ArenaH: Fx.FromDouble(arena), UnitCeiling: 200,
+                Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5,
+                DamageVariancePct: variancePct);
+
+            var setup = new BattleSetup((ulong)(888 + s), "scale", units.MoveToImmutable(), structs.ToImmutable(), p);
+
+            var (result, state) = BattleSim.ResolveWithState(setup);
+
+            Assert.InRange(result.TicksElapsed, 0, maxTicks);          // always terminates
+            foreach (var v in state.Pos)
+            {
+                Assert.True(double.IsFinite(v.X.V), $"scale seed {s}: NaN/Inf X");
+                Assert.True(double.IsFinite(v.Y.V), $"scale seed {s}: NaN/Inf Y");
+            }
+            Assert.Matches("^[0-9a-f]{64}$", result.FinalStateHash);
+            Assert.Equal(result.FinalStateHash, BattleSim.Resolve(setup).FinalStateHash);   // reproducible
+        }
+    }
+
     private static int Below(ref RngState s, uint bound)
     {
         var (ns, v) = Pcg32.NextBelow(s, bound);

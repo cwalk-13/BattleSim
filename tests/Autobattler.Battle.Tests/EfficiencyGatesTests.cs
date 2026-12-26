@@ -22,21 +22,14 @@ namespace Autobattler.Battle.Tests;
 /// It is kept far above the real number so it never flakes; it exists only to catch an accidental O(n³).</item>
 /// </list>
 /// <para>
-/// <b>Deliberately NOT here (deferred to Slice 5, where the spatial grid gives a baseline to compare
-/// against):</b> BenchmarkDotNet throughput/scaling numbers (ms/battle, ticks/s at N = 50/100/200/500),
-/// the grid-vs-naive throughput comparison, the near-linear scaling-shape assertion, and cell-size tuning.
-/// Those are tracked measurements with a recorded baseline + a &gt;20% regression alert, NOT hard gates —
-/// a tight wall-clock gate would re-introduce exactly the flakiness this project has already paid for once.
-/// </para>
-/// <para>
-/// <b>Scope note on the allocation gate.</b> It asserts the property for a <em>melee</em> steady state,
-/// which is the sim's hot path and is already zero-alloc today (the <c>Fx</c>/<c>Vec2</c> value types, the
-/// <c>ref struct MoveContext</c>, the <c>Array.Clear</c>-reused pending buffers and the double-buffered
-/// position swap allocate nothing per tick). The one known per-tick allocator is projectile spawning —
-/// <c>projectiles.Add(new Projectile(...))</c> grows a <c>List&lt;Projectile&gt;</c>, and resolved shots are
-/// only flagged <c>Active=false</c>, never removed, so the list grows unbounded over a long projectile-heavy
-/// battle. That is a Slice-5 follow-up (pool/compact, keeping resolve order byte-identical); until then this
-/// gate deliberately covers the melee loop only. See docs/build-log.md and docs/battlesim-build-plan.md.
+/// <b>Slice-5 additions.</b> The zero-alloc gate now also covers the <em>gridded 200-unit separation</em>
+/// loop (<see cref="AllocationGate_GridSeparation_200Units_IsZeroAllocPerTick"/>) and the <em>ranged</em>
+/// projectile loop (<see cref="AllocationGate_RangedTickLoop_IsZeroAllocPerTick"/>) now that the projectile
+/// list is compacted (it no longer grows unbounded). A loose grid-vs-naive throughput tracker
+/// (<see cref="GridThroughput_200SparseUnits_NotDramaticallySlowerThanNaive"/>) stands in for the
+/// BenchmarkDotNet harness: a full statistical ms/battle baseline at N = 50/100/200/500 is intentionally
+/// deferred (it needs a separate project + dependency), the in-process tracker catches the gross regressions
+/// (a grid degenerating to O(n²)) without the flakiness a precise wall-clock gate would reintroduce.
 /// </para>
 /// </summary>
 public class EfficiencyGatesTests
@@ -131,6 +124,122 @@ public class EfficiencyGatesTests
             "blow-up (e.g. an accidental O(n³)), not ordinary jitter — investigate before relaxing it.");
     }
 
+    // --- Gate A2: the gridded 200-unit separation loop is zero-alloc per tick ----------------------------
+
+    [Fact]
+    public void AllocationGate_GridSeparation_200Units_IsZeroAllocPerTick()
+    {
+        // 200-unit non-terminating melee steady state ⇒ Auto selects the spatial grid (n > 100). The grid is
+        // allocated ONCE per resolve and rebuilt/queried each tick via reused buffers (Array.Clear/Copy, a
+        // shared scratch), so the per-tick marginal must still be zero. Differencing cancels the one-time grid
+        // allocation (identical n for both tick counts). Fewer/shorter resolves than the cheap n=8 gates, since
+        // each 200-unit resolve is far more work and Resolve is already tier-1 hot from the earlier tests.
+        const int shortTicks = 150;
+        const int longTicks  = 450;
+        var shortSetup = MakeMeleeSteadyState(units: 200, ticks: shortTicks);
+        var longSetup  = MakeMeleeSteadyState(units: 200, ticks: longTicks);
+
+        Assert.Equal(shortTicks, BattleSim.Resolve(shortSetup).TicksElapsed);
+        Assert.Equal(longTicks,  BattleSim.Resolve(longSetup).TicksElapsed);
+
+        AssertZeroMarginalAlloc(shortSetup, longSetup, shortTicks, longTicks, "gridded 200-unit separation", warmup: 20);
+    }
+
+    // --- Gate A3: the ranged (projectile) steady state is zero-alloc per tick (post projectile-compaction) -
+
+    [Fact]
+    public void AllocationGate_RangedTickLoop_IsZeroAllocPerTick()
+    {
+        // A non-terminating RANGED steady state: harmless (Atk 0) shooters fire every cooldown, projectiles
+        // fly and resolve continuously. Before Slice 5 the in-flight List<Projectile> grew unbounded (a
+        // per-tick allocator) so this path was excluded; with order-preserving compaction the in-flight count
+        // is bounded, the list capacity settles during warmup, and the extra ticks allocate nothing — so the
+        // marginal per-tick allocation is zero. (The one-time list growth to steady-state capacity is identical
+        // for both tick counts and cancels in the differencing.)
+        const int shortTicks = 500;
+        const int longTicks  = 2500;
+        var shortSetup = MakeRangedSteadyState(units: 8, ticks: shortTicks);
+        var longSetup  = MakeRangedSteadyState(units: 8, ticks: longTicks);
+
+        Assert.Equal(shortTicks, BattleSim.Resolve(shortSetup).TicksElapsed);
+        Assert.Equal(longTicks,  BattleSim.Resolve(longSetup).TicksElapsed);
+
+        AssertZeroMarginalAlloc(shortSetup, longSetup, shortTicks, longTicks, "ranged projectile");
+    }
+
+    // --- Tracked (loose) grid-vs-naive throughput at 200 sparse units ------------------------------------
+
+    // A catastrophic-regression net, NOT a precision benchmark (BenchmarkDotNet territory — see the class
+    // summary). On a SPARSE 200-unit field the grid's separation query touches a handful of neighbours where
+    // the naive scan touches ~100, so the grid should be comparable-or-faster; we only assert it is not
+    // DRAMATICALLY slower (min-of-samples, a generous 3× bound) so an accidental de-optimization or a grid
+    // that degenerates to O(n²) shows up, while ordinary timing jitter never flakes it.
+    [Fact]
+    public void GridThroughput_200SparseUnits_NotDramaticallySlowerThanNaive()
+    {
+        var setup = MakeSparseSteadyState(units: 200, ticks: 400);
+
+        // sanity: the grid is a perf change only — identical result at this scale
+        var naiveRes = BattleSim.ResolveWithState(setup, BattleSim.GridMode.ForceNaive).Result;
+        var gridRes  = BattleSim.ResolveWithState(setup, BattleSim.GridMode.ForceGrid).Result;
+        Assert.Equal(naiveRes.FinalStateHash, gridRes.FinalStateHash);
+
+        for (int w = 0; w < 5; w++)   // warm both paths past tier-up
+        {
+            BattleSim.ResolveWithState(setup, BattleSim.GridMode.ForceNaive);
+            BattleSim.ResolveWithState(setup, BattleSim.GridMode.ForceGrid);
+        }
+
+        long naiveMin = long.MaxValue, gridMin = long.MaxValue;
+        for (int s = 0; s < 5; s++)
+        {
+            var swN = Stopwatch.StartNew();
+            BattleSim.ResolveWithState(setup, BattleSim.GridMode.ForceNaive);
+            swN.Stop();
+            var swG = Stopwatch.StartNew();
+            BattleSim.ResolveWithState(setup, BattleSim.GridMode.ForceGrid);
+            swG.Stop();
+            naiveMin = Math.Min(naiveMin, swN.ElapsedTicks);
+            gridMin  = Math.Min(gridMin,  swG.ElapsedTicks);
+        }
+
+        Assert.True(gridMin <= naiveMin * 3,
+            $"grid ({gridMin} ticks) was > 3× the naive path ({naiveMin} ticks) at 200 sparse units — the grid " +
+            "should be comparable-or-faster here, so this suggests it degenerated toward O(n²); investigate " +
+            "(this is a loose net, not a precise benchmark — relax only with a real cause).");
+    }
+
+    // --- shared differencing helper ----------------------------------------------------------------------
+
+    private static void AssertZeroMarginalAlloc(
+        BattleSetup shortSetup, BattleSetup longSetup, int shortTicks, int longTicks, string label, int warmup = 200)
+    {
+        for (int w = 0; w < warmup; w++)
+        {
+            BattleSim.Resolve(shortSetup);
+            BattleSim.Resolve(longSetup);
+        }
+
+        long minShort = long.MaxValue, minLong = long.MaxValue;
+        for (int s = 0; s < 8; s++)
+        {
+            long b = GC.GetAllocatedBytesForCurrentThread();
+            BattleSim.Resolve(shortSetup);
+            long m = GC.GetAllocatedBytesForCurrentThread();
+            BattleSim.Resolve(longSetup);
+            long e = GC.GetAllocatedBytesForCurrentThread();
+            minShort = Math.Min(minShort, m - b);
+            minLong  = Math.Min(minLong,  e - m);
+        }
+
+        long marginal = minLong - minShort;
+        double perTick = (double)marginal / (longTicks - shortTicks);
+        Assert.True(marginal == 0,
+            $"{label} tick loop allocated {marginal} bytes over {longTicks - shortTicks} extra ticks " +
+            $"(~{perTick:F3} bytes/tick); expected 0. A per-tick `new`, LINQ, boxing, or a growing collection " +
+            "has entered the hot path — find and remove it (see EfficiencyGatesTests).");
+    }
+
     // --- helper: the non-terminating melee steady state --------------------------------------------------
 
     /// <summary>
@@ -166,5 +275,75 @@ public class EfficiencyGatesTests
 
         return new BattleSetup(
             1UL, "efficiency-steady-state", b.MoveToImmutable(), ImmutableArray<StructureSpec>.Empty, p);
+    }
+
+    /// <summary>
+    /// A non-terminating RANGED steady state: <paramref name="units"/> harmless (Atk 0) shooters in two
+    /// facing columns, each continuously firing homing projectiles at an enemy in range. Projectiles are born
+    /// and resolved every few ticks, so the in-flight list churns — exercising the projectile hot path and the
+    /// order-preserving compaction. No deaths (Atk 0) ⇒ runs the full <paramref name="ticks"/>. Exact integer
+    /// <c>Fx</c>; variance off; no structures; no sudden death.
+    /// </summary>
+    private static BattleSetup MakeRangedSteadyState(int units, int ticks)
+    {
+        // projSpeed 50, dist 10 ⇒ fly = ceil(10 / 50 / 0.05) = 4 ticks; cd 3 ⇒ a small, bounded in-flight set.
+        var stats = new UnitStats(
+            MaxHp: 1_000_000, Atk: 0, CooldownTicks: 3,
+            Range: Fx.FromInt(50), Speed: Fx.Zero,                        // in range, static (no separation drift)
+            Attack: AttackKind.Projectile, ProjectileSpeed: Fx.FromInt(50), SplashRadius: Fx.Zero);
+
+        var b = ImmutableArray.CreateBuilder<UnitSpec>(units);
+        for (int i = 0; i < units; i++)
+        {
+            int team = i % 2;                       // hoisted — JIT-SHAPE GUARD
+            int x    = 10 + team * 10;              // team 0 at x=10, team 1 at x=20 → 10 apart (in range)
+            int y    = (i / 2) * 5;                 // same-team 5 apart in y (> 1.0 separation radius)
+            var pos  = new Vec2(Fx.FromInt(x), Fx.FromInt(y));
+            b.Add(new UnitSpec(i, team, pos, "ranged-steady", 1, stats));
+        }
+
+        var p = new BattleParams(
+            TickHz: 20, MaxTicks: ticks, SuddenDeathTick: int.MaxValue,
+            ArenaW: Fx.FromInt(200), ArenaH: Fx.FromInt(200), UnitCeiling: 200,
+            Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5,
+            DamageVariancePct: 0);
+
+        return new BattleSetup(
+            1UL, "ranged-steady-state", b.MoveToImmutable(), ImmutableArray<StructureSpec>.Empty, p);
+    }
+
+    /// <summary>
+    /// A non-terminating SPARSE melee steady state for the throughput tracker: <paramref name="units"/>
+    /// harmless units on a wide 4.0-spacing lattice (same-team neighbours well outside the 1.0 nudge radius),
+    /// so the separation query is genuinely sparse — the regime where the grid should beat the naive scan.
+    /// Teams face across 1.0 in x so everyone holds in range (Atk 0 ⇒ no deaths). Exact integer <c>Fx</c>.
+    /// </summary>
+    private static BattleSetup MakeSparseSteadyState(int units, int ticks)
+    {
+        var stats = new UnitStats(
+            MaxHp: 100, Atk: 0, CooldownTicks: 5,
+            Range: Fx.FromFraction(3, 2), Speed: Fx.FromFraction(1, 2),
+            Attack: AttackKind.Melee, ProjectileSpeed: Fx.Zero, SplashRadius: Fx.Zero);
+
+        var b = ImmutableArray.CreateBuilder<UnitSpec>(units);
+        for (int i = 0; i < units; i++)
+        {
+            int team = i % 2;                       // hoisted — JIT-SHAPE GUARD
+            int col  = i / 2;                       // same-team column index
+            int x    = 10 + team;                   // teams 1.0 apart in x (in range of each other)
+            int y    = col * 4;                     // 4.0 apart in y ⇒ sparse (no neighbour within 1.0)
+            var pos  = new Vec2(Fx.FromInt(x), Fx.FromInt(y));
+            b.Add(new UnitSpec(i, team, pos, "sparse", 1, stats));
+        }
+
+        int side = units * 2 + 20;                  // arena comfortably larger than the lattice extent
+        var p = new BattleParams(
+            TickHz: 20, MaxTicks: ticks, SuddenDeathTick: int.MaxValue,
+            ArenaW: Fx.FromInt(side), ArenaH: Fx.FromInt(side), UnitCeiling: 200,
+            Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5,
+            DamageVariancePct: 0);
+
+        return new BattleSetup(
+            1UL, "sparse-steady-state", b.MoveToImmutable(), ImmutableArray<StructureSpec>.Empty, p);
     }
 }

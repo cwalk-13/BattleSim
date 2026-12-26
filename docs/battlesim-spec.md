@@ -248,13 +248,29 @@ interface IMovementStrategy {
 ## 9. Scale & performance
 
 - **Unit ceiling 200** (`BattleParams.UnitCeiling`), hard cap; beyond it the orchestrator merges / omits (the
-  meta's concern, but the sim enforces the ceiling defensively, spawns included).
-- **Spatial hash grid** (uniform, cell ≈ max attack / leash range) for nearest-enemy, separation, and AoE
-  queries **above ~100 units**; naive O(n²) is fine below and is the correctness reference the grid is tested
-  against (§12).
-- **Battle-length guards:** soft cap **~30 s (600 ticks @ 20 Hz)** → **sudden-death ramp** (all units take an
-  escalating %-max-HP per tick) → **hard cap** `MaxTicks` (default 1200 = 60 s) forcing a decision. Bounds
-  worst-case headless re-sim time for leaderboard verification.
+  meta's concern, but the sim enforces the ceiling defensively, spawns included). **Realized (Slice 5):** when
+  `Units.Length > UnitCeiling` the sim keeps exactly the `UnitCeiling` **lowest `SlotIndex`** units and omits
+  the rest (deterministic; the omitted units get no `UnitFate`). The SoA is sized to the effective count;
+  pre-allocating to the ceiling for spawn headroom (§5) is a Slice-6 concern.
+- **Spatial hash grid** (uniform, cell ≈ max attack / leash range) for separation and AoE queries **above
+  ~100 units**; naive O(n²) is fine below and is the correctness reference the grid is tested against (§12).
+  **Realized (Slice 5):** a reusable dense-CSR grid (`SpatialGrid.cs`), allocated once per resolve and rebuilt
+  each tick from reused buffers (zero per-tick allocation). Cell size is arena-derived and capped so the grid
+  is at most 128×128 cells (cell ≥ 1.0). `Query` returns an ascending-`SlotIndex`-sorted candidate **superset**
+  which the caller filters with the exact same predicate as the naive path; because both the separation nudge
+  (integer-additive) and the AoE splash (one additive write per distinct target, killer chosen first-writer)
+  are **order-independent**, the grid is **byte-identical** to O(n² ) (the §12 equivalence gate pins this).
+  **Nearest-enemy targeting stays O(n²)** in both modes (it already runs only every `RetargetEveryTicks`);
+  gridding it is a later optimization. Mode is auto-selected by unit count (`GridMode.Auto`); `ForceNaive` /
+  `ForceGrid` exist for the equivalence test.
+- **Battle-length guards:** soft cap **~30 s (600 ticks @ 20 Hz)** → **sudden-death ramp** → **hard cap**
+  `MaxTicks` (default 1200 = 60 s) forcing a decision. Bounds worst-case headless re-sim time for leaderboard
+  verification. **Realized (Slice 5):** at `tick ≥ SuddenDeathTick` every living **mobile unit, both sides**
+  (never the Capital / towers — consistent with §11) takes an escalating fraction of its own `MaxHp` as
+  environmental damage — **2 %/tick accumulating** (`over·200` basis points, i.e. 2 % at the first ramp tick,
+  4 % at the second, …), capped at 100 %/tick and floored at 1 HP — applied via `pendingDamage` *before* the
+  death phase, so it obeys same-tick simultaneity and credits no killer. This guarantees termination well
+  before the hard cap. Set `SuddenDeathTick` past `MaxTicks` to disable it.
 
 ## 10. Public API & types
 

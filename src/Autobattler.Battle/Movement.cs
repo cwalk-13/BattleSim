@@ -27,12 +27,21 @@ internal readonly ref struct MoveContext
     public readonly ReadOnlySpan<bool> SAlive;
     public readonly ArenaBounds Arena;
 
+    // Optional Slice-5 spatial grid for the separation neighbour query, built this tick over the tick-start
+    // snapshot (the same positions <see cref="Pos"/> wraps). When null, separation falls back to the O(n²)
+    // scan — the two are byte-identical (the grid is a candidate accelerator only). GridScratch is a
+    // caller-owned reusable buffer (length ≥ unit count) the query fills; sharing it keeps the path zero-alloc.
+    public readonly SpatialGrid? Grid;
+    public readonly int[]? GridScratch;
+
     public MoveContext(
         ReadOnlySpan<Vec2> pos, ReadOnlySpan<int> team, ReadOnlySpan<bool> alive,
-        ReadOnlySpan<Vec2> sPos, ReadOnlySpan<Fx> sRadius, ReadOnlySpan<bool> sAlive, ArenaBounds arena)
+        ReadOnlySpan<Vec2> sPos, ReadOnlySpan<Fx> sRadius, ReadOnlySpan<bool> sAlive, ArenaBounds arena,
+        SpatialGrid? grid = null, int[]? gridScratch = null)
     {
         Pos = pos; Team = team; Alive = alive;
         SPos = sPos; SRadius = sRadius; SAlive = sAlive; Arena = arena;
+        Grid = grid; GridScratch = gridScratch;
     }
 }
 
@@ -73,10 +82,14 @@ internal sealed class Free2D : IMovementStrategy
     // Authored fixed-point constant, converted ONCE (never via FromDouble inside the tick loop).
     private static readonly Fx SeparationCap = Fx.FromDouble(0.05);
 
+    // The separation influence radius: neighbours strictly within 1.0 unit push apart (the predicate below is
+    // lenSq < Fx.Scale). The grid query uses this radius to gather the candidate superset.
+    private static readonly Fx SeparationRadius = Fx.FromInt(1);
+
     public Vec2 NextPosition(int i, Vec2 current, Vec2 target, bool hasTarget, Fx speed, Fx stopAt, in MoveContext ctx)
     {
         Vec2 step = hasTarget ? current.AdvanceToRange(target, speed, stopAt) : current;
-        step += Separation(i, ctx.Pos, ctx.Team, ctx.Alive);
+        step += Separation(i, in ctx);
         step  = step.Clamp(ctx.Arena.W, ctx.Arena.H);
         step  = ClampOutOfStructures(step, ctx.SPos, ctx.SRadius, ctx.SAlive);
         return step;
@@ -94,12 +107,38 @@ internal sealed class Free2D : IMovementStrategy
     /// 0.4 apart collapsed to coincident), the exact opposite of the spec. The correct capped away-push is
     /// <c>origin.StepToward(d, cap) = unit(d)·cap</c>. No pinned golden has a same-team adjacency, so this
     /// does not move them; it does change the (unpinned, property-asserted) determinism-gate trajectories.
+    /// </para>
+    /// <para>
+    /// Slice-5 scale: when a <see cref="SpatialGrid"/> is supplied (large battles, spec §9) the same-team
+    /// neighbours within 1.0 are gathered from the grid instead of scanned O(n²). The grid returns candidates
+    /// in ascending <c>SlotIndex</c>, so the summation order — and thus the fixed-point result — is identical
+    /// to the naive 0..n scan; the per-candidate predicate is byte-for-byte the same. Proven byte-identical by
+    /// <c>GridEquivalenceTests</c>.
     /// </para></summary>
-    private static Vec2 Separation(int i, ReadOnlySpan<Vec2> pos, ReadOnlySpan<int> team, ReadOnlySpan<bool> alive)
+    private static Vec2 Separation(int i, in MoveContext ctx)
     {
         var push   = new Vec2(Fx.Zero, Fx.Zero);
         var origin = new Vec2(Fx.Zero, Fx.Zero);
-        for (int k = 0; k < pos.Length; k++)
+        var pos    = ctx.Pos;
+        var team   = ctx.Team;
+        var alive  = ctx.Alive;
+
+        if (ctx.Grid is { } grid && ctx.GridScratch is { } scratch)
+        {
+            int count = grid.Query(pos[i], SeparationRadius, scratch);  // candidate superset, ascending SlotIndex
+            for (int qi = 0; qi < count; qi++)
+            {
+                int k = scratch[qi];
+                if (k == i || !alive[k] || team[k] != team[i]) continue;
+                var d = pos[i] - pos[k];
+                long lenSq = d.LenSq.Raw;
+                if (lenSq < Fx.Scale && lenSq > 0)
+                    push += origin.StepToward(d, SeparationCap);
+            }
+            return push;
+        }
+
+        for (int k = 0; k < pos.Length; k++)                            // naive O(n²) reference (small battles)
         {
             if (k == i || !alive[k] || team[k] != team[i]) continue;   // dead units free their space
             var d = pos[i] - pos[k];                                    // from neighbour k toward unit i

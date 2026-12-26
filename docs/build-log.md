@@ -976,3 +976,116 @@ layout UNCHANGED** (structures still hash `{hp, alive}`; an indestructible struc
 failed, 0 skipped** (incl. all 6 determinism gates, efficiency gates, invariant fuzz). CapitalBreach golden
 captured via a throwaway console probe against the library, then deleted. Local, 2026-12-26, ARM64 macOS /
 .NET 10.
+
+---
+
+## Slice 5 — Scale: spatial grid, guards, `UnitCeiling`, CLI    (2026-12-26, green & reviewed)
+
+> Slice 5 "Pass 2" — the perf/scale slice proper. (Pass 1, the asymmetric wave-defense combat-model
+> reconciliation, landed earlier the same day as commit `1baafb6`; this entry is the Pass-2 follow-up in the
+> working tree.)
+
+**Summary.** Added a uniform spatial grid (separation + AoE queries) that is **byte-identical** to the naive
+O(n²) reference, the §9 battle-length **sudden-death ramp**, deterministic **`UnitCeiling` enforcement**,
+**order-preserving projectile-list compaction** (so the in-flight `List<Projectile>` no longer grows
+unbounded), and the thin **`resolve setup.json → result.json` CLI**. Nearest-enemy targeting stays O(n²) in
+both modes (it runs only every `RetargetEveryTicks`). No hash-layout change; all goldens unchanged.
+
+**Files added / changed.**
+- library (`src/Autobattler.Battle/`):
+  - **`SpatialGrid.cs` (new)** — reusable dense-CSR uniform grid; one allocation per resolve, rebuilt each tick
+    from reused buffers (`Array.Clear`/`Array.Copy`, a shared scratch) ⇒ zero per-tick allocation.
+  - **`BattleSim.cs`** — `GridMode { Auto, ForceNaive, ForceGrid }` (internal) + `ResolveWithState(setup, mode)`;
+    `Resolve` now delegates to `Auto`. `UnitCeiling` cap (keep lowest-`SlotIndex` units). Grid built pre-move
+    (separation) and lazily rebuilt post-move on first AoE splash. Projectile compaction after the
+    projectile-resolve phase. New **phase 5a** sudden-death ramp (before the death phase).
+  - **`Movement.cs`** — `MoveContext` gained optional `SpatialGrid? Grid` + `int[]? GridScratch`; `Free2D`
+    separation uses the grid when present, else the naive scan (identical predicate ⇒ identical result).
+- cli (`src/Autobattler.Battle.Cli/`):
+  - **`CliJson.cs` (new)** — `ReadSetup(string)→BattleSetup` / `WriteResult(BattleResult)→string`. Doubles at
+    the authoring boundary → `Fx.FromDouble`; enums by name (case-insensitive); output is **camelCase**,
+    `WriteIndented`, enum values by name.
+  - **`Program.cs`** — `resolve <setup.json> <result.json>` dispatch (reads, resolves, writes, echoes the hash
+    to stdout). `--kat` / `--seed` modes retained (Gate 2 depends on `--seed`).
+- tests (`tests/Autobattler.Battle.Tests/`): `GridEquivalenceTests.cs` (new), `SuddenDeathAndCeilingTests.cs`
+  (new), `CliResolveTests.cs` (new); `InvariantFuzzTests.cs` (+ scale fuzz), `EfficiencyGatesTests.cs`
+  (+ two alloc gates + a throughput tracker).
+- other (docs): spec §9 rewritten to the realized grid / ramp / ceiling; build-plan Slice 5 "landed" banner;
+  this entry.
+
+**Types & public API added / changed.** No change to the public surface (`Resolve` / `BattleResult` /
+`BattleSetup` identical). New **internal** `BattleSim.GridMode` + `ResolveWithState(setup, GridMode)` overload
+(for the equivalence test, via `InternalsVisibleTo`). New internal `SpatialGrid`. `MoveContext` gained two
+optional grid fields. The CLI's JSON DTOs are CLI-private.
+
+**Tests added.** Names + key asserted outcomes:
+- `GridEquivalenceTests.Grid_Equals_Naive_ByteIdentical_OverRandomSetups` — 150 varied random setups (n up to
+  181, with/without Capital, melee+ranged+AoE, armed/indestructible towers, ramp half the time) each resolved
+  `ForceNaive` vs `ForceGrid`: **identical `FinalStateHash`** (+ Outcome/TicksElapsed/PlayerLifeDamage).
+- `…DenseSeparationCrowd` (180 units on a 0.5 lattice, heavy separation) and `…LargeAoeBarrage` (big splash
+  radii spanning many cells) — byte-identical.
+- `SuddenDeathAndCeilingTests.SuddenDeath_TerminatesANeverResolvingBattle_BeforeHardCap` — a harmless (Atk 0)
+  stalemate runs the full 1000-tick cap with ramp off; with `SuddenDeathTick=10` it terminates at **exactly
+  20 ticks** (2+4+…+20 = 110 ≥ 100 HP kills the attacker at tick 19), Outcome `Cleared`, both `Killed`.
+- `…SuddenDeath_DamageEscalates_EachTick` — a 1 000 000-HP tank at `SuddenDeathTick=5`: remaining HP at
+  MaxTicks 6/7/8 = **980 000 / 940 000 / 880 000** (per-tick drop 20k→40k→60k; escalation asserted).
+- `…UnitCeiling_CapsRoster_ToLowestSlotIndices_Deterministically` — 6 units, ceiling 4 ⇒ exactly fates for
+  slots **{0,1,2,3}**, none for 4/5; identical hash across runs.
+- `CliResolveTests.Cli_Resolve_JsonSetup_MatchesInProcess_AndReproduces` — spawns the CLI on a written
+  `setup.json`; the `result.json` + echoed hash **equal the in-process `BattleSim.Resolve`** of the same
+  setup, and a second process run reproduces it.
+- `InvariantFuzzTests.Scale_200Units_Lopsided_StructureOnly_NoNaN_Terminate_Reproducible` — 30 setups at
+  ~150–219 units (two-sided / lopsided / structure-only), via `Auto` (⇒ grid): always terminates within the
+  cap, no NaN/Inf in positions, well-formed hash, reproducible.
+- `EfficiencyGatesTests` — `AllocationGate_GridSeparation_200Units_IsZeroAllocPerTick` and
+  `AllocationGate_RangedTickLoop_IsZeroAllocPerTick` (both **0 marginal bytes/tick** by differencing short vs
+  long tick counts); `GridThroughput_200SparseUnits_NotDramaticallySlowerThanNaive` (loose min-of-samples net:
+  grid ≤ 3× naive at 200 sparse units — catches a grid degenerating to O(n²); not a precision benchmark).
+
+**Determinism & hashes.** All 6 determinism gates + invariant fuzz green. **No golden re-pin** — the grid is
+byte-identical to naive (the equivalence gate proves it) and the sudden-death ramp never fires for any pinned
+test (they all end before `SuddenDeathTick`), so OneVsOne / MutualKill / CapitalBreach are **unchanged**. **No
+hash byte-layout change.**
+
+**Decisions & deviations.**
+- **Grid scope = separation + AoE only; nearest-enemy stays O(n²).** Retargeting already runs only every
+  `RetargetEveryTicks`, so it is not the hot cost; gridding it is deferred. The grid is **engaged by unit
+  count** (`Auto`, threshold 100) and is byte-identical regardless, so the threshold is a pure perf knob.
+- **Byte-identity rests on order-independence.** Separation (integer-additive push) and AoE (one additive
+  write per distinct target; killer = first writer) are order-independent; `Query` still returns an
+  ascending-`SlotIndex` candidate superset and the caller re-applies the exact naive predicate, so grid output
+  matches naive bit-for-bit. One grid object is rebuilt twice per tick (pre-move for separation, post-move —
+  lazily, on the first splash — for AoE).
+- **`UnitCeiling` = keep the lowest `SlotIndex` units; size the SoA to the effective count.** Pre-allocating to
+  the ceiling for spawn headroom (spec §5) is left to Slice 6.
+- **Ramp = escalating 2 %/tick of MaxHp, capped 100 %, floored 1 HP, mobile units only**, applied via
+  `pendingDamage` before the death phase (so same-tick simultaneity holds and no killer is credited). Aligns
+  §9 with the §11 reconciliation (never the Capital / towers). Disabled by `SuddenDeathTick > MaxTicks`.
+- **Projectile compaction preserves relative order** of in-flight shots (write-cursor drop of resolved
+  entries), so resolution order — hence pending/killer/HP/hash — is unchanged.
+- **BenchmarkDotNet deferred.** A full statistical ms/battle harness at N = 50/100/200/500 needs a separate
+  project + NuGet dependency; replaced for now by the in-process loose throughput tracker above. Flagged in the
+  build-plan banner. **(Open for the user to confirm.)**
+
+**Gotchas.**
+- The 200-unit zero-alloc gate with the shared 200-iteration warmup made the suite take **2m+**; the shared
+  helper now takes a `warmup` param and the 200-unit gate uses 20 (Resolve is already tier-1 hot from earlier
+  tests) with shorter tick counts — suite back to **~8 s**.
+- `ImmutableArray.CreateBuilder<T>()` with no capacity throws on `MoveToImmutable()` (Count ≠ Capacity) — use
+  `ToImmutable()` for variable-length builders (bit the equivalence test's structures builder).
+- CLI output JSON defaulted to **PascalCase**; the round-trip test reads camelCase keys — set
+  `PropertyNamingPolicy = CamelCase` on the writer (matches the input convention).
+- Top-level-statement `Program.cs` shares one scope: the `resolve` block's local can't be named `setup` (the
+  `--seed` path already uses it) — named it `resolveSetup`.
+
+**For the next slice (Slice 6 — mid-battle spawning, `docs/battlesim-summoning-spec.md`).**
+- Pre-allocate the unit SoA to `UnitCeiling` (spec §5) so a spawn is an append, not a realloc; the grid's
+  internal arrays are already sized from a max-N ctor and can take the same ceiling.
+- `SpawnSpec` is not added yet. Spawned units must get the next free `SlotIndex` deterministically.
+- If the user wants the real BenchmarkDotNet harness, that is a small standalone addition (new project under a
+  `bench/` folder); it does not touch the sim.
+
+**Verified by.** `dotnet build -c Release` clean (0 warnings). `dotnet test -c Release` → **88 passed, 0
+failed, 0 skipped** (the 3 new test files + the extended fuzz/efficiency gates, all 6 determinism gates,
+goldens unchanged), ~8 s. Local, 2026-12-26, ARM64 macOS / .NET 10. **Not committed** — left in the working
+tree for review.

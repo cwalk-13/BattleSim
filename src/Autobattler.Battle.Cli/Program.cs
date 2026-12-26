@@ -1,13 +1,45 @@
 ﻿using Autobattler.Battle;
 using Autobattler.Battle.Cli;
 
-// Minimal headless runner for the fresh-process determinism gate (Slice 0). Slice 5 grows this into
-// the real `resolve setup.json -> result.json` CLI.
+// Headless runner.
 //
+//   Autobattler.Battle.Cli resolve <setup.json> <result.json>                      → writes the result JSON,
+//                                                                                     echoes FinalStateHash on stdout
 //   Autobattler.Battle.Cli --seed <ulong> [--units N] [--ticks N] [--cosmetic N]   → prints FinalStateHash
 //   Autobattler.Battle.Cli --kat                                                   → prints the Pcg32 KAT sequence
 //
-// Output is ONLY the requested value(s) on stdout, so callers can parse it directly.
+// `resolve` is the Slice-5 verifier building block: a fully-specified setup (JSON, doubles at the authoring
+// boundary) in, a BattleResult (JSON) out, plus the hash on stdout for scripting. `--seed` drives the
+// fresh-process determinism gate. Output is ONLY the requested value(s) on stdout, so callers can parse it.
+
+if (args.Length > 0 && args[0] == "resolve")
+{
+    if (args.Length < 3)
+    {
+        Console.Error.WriteLine("usage: resolve <setup.json> <result.json>");
+        Environment.Exit(2);
+        return;
+    }
+
+    string inPath  = args[1];
+    string outPath = args[2];
+    BattleSetup resolveSetup;
+    try
+    {
+        resolveSetup = CliJson.ReadSetup(File.ReadAllText(inPath));
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"failed to read setup '{inPath}': {ex.Message}");
+        Environment.Exit(1);
+        return;
+    }
+
+    var result = BattleSim.Resolve(resolveSetup);
+    File.WriteAllText(outPath, CliJson.WriteResult(result));
+    Console.WriteLine(result.FinalStateHash);         // echo the hash for scripting / fresh-process checks
+    return;
+}
 
 if (args.Length > 0 && args[0] == "--kat")
 {

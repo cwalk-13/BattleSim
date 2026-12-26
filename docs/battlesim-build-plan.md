@@ -123,6 +123,14 @@ compiles against the same interface.
 
 ## Slice 5 — Scale: spatial grid, guards, perf
 
+> **Status — landed 2026-12-26 (Pass 2), green & reviewed.** Grid (separation + AoE; nearest stays O(n²)),
+> sudden-death ramp, `UnitCeiling` enforcement, order-preserving projectile-list compaction, and the `resolve`
+> CLI are in; the grid≡naive equivalence gate, guard/ceiling behavioral tests, scale fuzz, and the extended
+> efficiency gates (zero-alloc at 200 units + ranged) all pass; goldens unchanged. **Deferred:** a full
+> **BenchmarkDotNet** project (ms/battle at N = 50/100/200/500) — replaced for now by an in-process loose
+> grid-vs-naive throughput tracker; it needs a separate project + dependency and is a tracked measurement, not
+> a gate. See `docs/build-log.md` → "Slice 5 — Scale".
+
 **Deliverable:** uniform spatial-hash grid for nearest/separation/AoE **above ~100 units**; battle-length
 guards (soft cap → sudden-death ramp → hard cap); `UnitCeiling` enforcement; a thin **headless CLI**
 (`resolve setup.json → result.json`) — the verifier's building block.
