@@ -1,0 +1,119 @@
+# CLAUDE.md
+
+Guidance for Claude Code working in this repository.
+
+## What this is
+
+BattleSim is a **pure, headless, deterministic C# library** that turns a fully-specified roster + seed
+into a battle outcome and a reproducible state hash. One entry point:
+`BattleSim.Resolve(BattleSetup) → BattleResult`. It is the battle half of a 9 Kings-style autobattler;
+the meta game, the roster→battle seam, and rendering are **out of scope** and live elsewhere.
+
+`docs/battlesim-spec.md` is the source of truth. Read it before writing sim code.
+
+## Current status — read first
+
+- **Slice 0 (bootstrap + determinism harness) is scaffolded and green.** Solution `BattleSim.slnx` (the
+  .NET 10 XML solution format), library `src/Autobattler.Battle`, a minimal runner
+  `src/Autobattler.Battle.Cli`, xUnit tests `tests/Autobattler.Battle.Tests`, and GitHub Actions CI
+  (`.github/workflows/ci.yml`). `dotnet build` / `dotnet test` are clean; all 5 determinism gates pass.
+- **The sim is still NEAR-EMPTY** — the spike skeleton only (advance-to-nearest + capped separation, two
+  PRNG streams, the canonical little-endian hash, and the placeholder movement jitter). Real combat
+  (HP/cooldowns/attacks/projectiles/AoE/death, structures, `Free2D`, sticky targeting, sudden-death, the
+  spatial grid) is **Slice 1 onward** and not built yet.
+- **Engine kernel copied in.** `src/Autobattler.Battle/Pcg32.cs` is a **verbatim copy** of the engine's
+  `src/TabletopEngine.Core/Rng.cs` (only the namespace changed — copied, never referenced). The KAT
+  matches the engine: `Pcg32Tests.MatchesEngineRng` compares it against a pristine copy of the engine
+  file kept as a test oracle. If the engine's `Rng.cs` ever changes, **re-copy** `Pcg32.cs` and the
+  oracle — don't hand-edit them.
+
+## The docs — what to read when
+
+| File | Use it for |
+| --- | --- |
+| `docs/battlesim-spec.md` | The build contract (v1.1): types, determinism rules, loop order, outcome rules. **The authority.** |
+| `docs/battlesim-build-plan.md` | The slice-by-slice plan: deliverables, tests, definition of done. |
+| `docs/battlesim-spike-code.md` | The proven skeleton to start Slice 0 from. A clean starting point, not the exact throwaway bytes. |
+| `docs/autobattler-background.md` | The "why" (architecture rationale). Background; not required to build. |
+
+When the spec and another doc disagree, **the spec wins** — then raise the discrepancy rather than guessing.
+
+## Tech stack & conventions
+
+- **C# / .NET 10.** Namespace `Autobattler.Battle` (change only deliberately).
+- **Struct-of-Arrays (SoA):** flat parallel arrays for units/structures, not objects — the performance
+  pattern from day one. Pre-allocate the unit SoA to `UnitCeiling` so spawning is an append, not a realloc.
+- **HP and damage are `long`** (roguelike multipliers overflow `int`).
+- All sim arithmetic goes through the **`Fx` / `Vec2`** math seam; all hashing through the one `Hash`.
+  v1 backs `Fx` with `double`; a later fixed-point v2 swaps only `Fx`'s internals + the hash byte layout —
+  `Resolve` / movement / targeting / combat stay untouched. Keep that seam intact.
+
+## Determinism is the product — never break these
+
+The guarantee: **same `BattleSetup` ⇒ byte-identical `FinalStateHash`, in-process, same machine/build.**
+Each rule below, if violated, silently corrupts the hash:
+
+- **No `System.Random` anywhere.** Use the copied `Pcg32` only (its seeded algorithm is stable; `System.Random`'s is not across .NET versions).
+- **Two PRNG streams:** `sim` (stream 1) drives gameplay randomness; `cosmetic` (stream 2) is view-only and
+  must **never** write simulated state or the hash.
+- **No `Dictionary` / `HashSet`** in simulated state or any gameplay decision. Every per-entity loop
+  iterates by **ascending `SlotIndex`**; spatial-grid queries sort candidates by `SlotIndex` before use.
+- **Deterministic tiebreaks by ascending `SlotIndex`** — never by RNG, never by hash-set iteration order.
+- **Explicit little-endian** for every byte serialization in the hash and in `battleSeed` derivation
+  (`BinaryPrimitives.Write*LittleEndian`) — **never `BitConverter`** (machine-endian).
+- **Float hygiene:** canonicalize signed zero (`-0.0` → `+0.0`) before hashing bits; **no `NaN` / `Inf`
+  may ever enter state** (an invariant the fuzz asserts; the `StepToward` zero-distance divide is guarded).
+- **Movement carries no RNG** once real combat lands — the sim stream feeds damage variance / crit instead.
+  The spike's movement jitter is a placeholder; remove it when combat arrives (per the docs).
+- **Same-tick simultaneity:** damage accumulates into `pendingDamage` against a tick-start HP snapshot;
+  deaths resolve in a death phase *after* all attacks/projectiles, so two mutual lethal blows both land.
+- **Tick loop order is fixed** (spec §4): retarget → move → attack → projectile-resolve → death → end-check.
+
+## Workflow
+
+- **Never commit or push.** Leave finished work in the working tree; the user reviews it and commits it
+  themselves. This holds even when a slice's tests and gates are all green.
+- **One slice per Claude Code session** (per the build plan). Don't start the next slice until the current
+  one's tests are green *and* reviewed.
+- **The 5 determinism gates are permanent regression tests** run on every slice — never rewritten per slice:
+  (1) same setup → one hash over ≥2000 in-process runs; (2) fresh-*process* reproducibility;
+  (3) fuzz ≥500 setups ×2 — each pair identical and the set highly distinct; (4) cosmetic-stream separation;
+  (5) seed sensitivity. Plus the always-terminates / no-`NaN` invariant fuzz.
+- **Golden hashes live in the repo.** When a slice legitimately changes battle results, re-pin the golden
+  hash **in the PR with a one-line justification — never silently.** Hash *stability* must still hold.
+- **Optimizations get equivalence tests** (optimized output byte-matches the reference) + perf assertions —
+  e.g. the spatial grid must produce a byte-identical hash to the O(n²) reference.
+- Each slice adds **behavioral tests with exact asserted outputs** (winner, exact remaining HP, exact tick
+  counts), not just "it runs."
+
+## Scope boundary — do not cross without being asked
+
+BattleSim is deliberately self-contained: **no reference to TabletopEngine**, no rendering, no wall-clock,
+no threads, no file / network / clock access, and **no in-battle player input**. It does not read or write
+the meta `GameState` and knows nothing of rounds, shops, or gold — it consumes a `BattleSetup` whose unit
+stats are already final (synergies pre-applied; BattleSim is synergy-agnostic). The seam/meta spec and
+rendering are separate efforts. `ResolveTraced` (per-tick frames) is **rendering-only** and must never feed
+the authoritative `Resolve` path.
+
+One genuinely open design call (spec §14): whether v1 includes **mid-battle spawning**. Don't assume —
+confirm before building it.
+
+## Build & test commands
+
+```bash
+dotnet build
+```
+
+```bash
+dotnet test
+```
+
+`dotnet test` runs the unit tests and all 5 determinism gates — including the fresh-process gate, which
+launches the CLI (`src/Autobattler.Battle.Cli`) as a child process. The minimal CLI prints a
+`FinalStateHash` for a seed:
+
+```bash
+dotnet run --project src/Autobattler.Battle.Cli -- --seed 7
+```
+
+The full `resolve setup.json → result.json` CLI arrives with Slice 5.

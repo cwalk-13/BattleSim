@@ -1,0 +1,372 @@
+# BattleSim — specification (v1.1)
+
+Status: **build-ready spec**, written to the locked decisions. No real combat built yet; the near-empty
+harness from the determinism spike is its proven skeleton.
+
+**Target: replicate 9 Kings** — a large-crowd 2-D autobattler where rosters deployed from a card/building
+meta fight automatically (200+ units in late play), with static structures (towers / castle) on the field.
+
+This is the contract BattleSim is built against. It is intentionally **self-contained**: BattleSim's only
+external dependency is a verbatim copy of the engine's `Pcg32` RNG (~60 lines). Everything else — the meta
+engine, the roster→battle seam, rendering — lives behind the `BattleSetup` input contract and is out of
+scope here. A fresh repo can build BattleSim v1 from this doc plus that one copied file.
+
+> **Background (not required to build BattleSim):** the architecture rationale (why a bespoke sim beside the
+> frozen TabletopEngine, "candidate D") and the two de-risking spikes (both passed) were captured in separate
+> analysis docs in the originating project. Carry them over if you want the "why"; this spec carries the
+> conclusions.
+
+## Locked decisions this spec is written to
+
+1. **Pure autobattler, no in-battle input.** `Resolve` is a pure function of `BattleSetup` (which carries the
+   seed). No input timeline; the run record stays simple.
+2. **2-D large-crowd combat** à la 9 Kings; 200+ units late game; static structures present.
+3. **Movement is a pluggable strategy** chosen in `BattleParams`. v1 builds/proves **Free2D** (advance-to-range
+   + capped separation). A 1-D / sidescroll and a lane model are **designed-for drop-ins** (1-D = constrained
+   2-D, same core) but **not built** now — and no 2-D-only assumption may block them.
+4. **Structures** (towers / castle) are first-class in `BattleSetup`, not only mobile units.
+5. **Determinism:** floats now behind the `Fx` swap seam; **in-process, same-machine** reproducible;
+   cross-machine fixed-point deferred. Two PRNG streams; `battleSeed` derived from the run seed.
+6. **Re-entry:** mechanism A (one continuous engine game), scalar `chooseNumber` receiver.
+7. **HP resets each battle; shop pool finite / curated; game in a separate repo** consuming the frozen engine
+   as a submodule; `Pcg32` copied. **Engine stays frozen.**
+
+---
+
+## 1. Purpose & scope
+
+BattleSim turns a fully-specified roster + seed into a battle outcome and a reproducible final-state hash.
+
+**It IS:** a pure, headless, deterministic C# library. One entry point, `Resolve(BattleSetup) → BattleResult`.
+Flat-array simulation, fixed timestep, its own two PRNG streams, its own canonical state hash. Its only
+external dependency is the copied `Pcg32`.
+
+**It is NOT:** it has **no reference to TabletopEngine**, no rendering, no wall-clock, no threads, and **no
+in-battle player input** of any kind. It does not read or write the meta `GameState`. It does not know what a
+"round", a "shop", or "gold" is. It does not decide how a roster is built, and it does not own balance data —
+it only consumes a `BattleSetup` whose unit stats are already resolved.
+
+The sim **is** the playback: the same `Resolve` run headless at full speed is the authoritative result; a view
+may later re-run it paced to real time to animate it (`ResolveTraced`, §10). What the player watches is what
+was computed — the only honest basis for verifiable leaderboards.
+
+## 2. Boundary & data flow
+
+```
+meta GameEngine (frozen)         orchestrator / seam (separate spec)              BattleSim (this spec)
+  owns roster, economy,   ──►    reads roster from meta GameState,         ──►    Resolve(BattleSetup)
+  structures, upgrades,          resolves synergies into final stats,             = BattleResult
+  synergies                      builds BattleSetup, derives battleSeed
+       ▲                                                                                  │
+       └───────────── scalar chooseNumber receiver ◄── PlayerLifeDamage ──────────────────┘
+```
+
+- **Input contract:** `BattleSetup` (§10). How the meta *produces* it — roster extraction, archetype→stats
+  resolution, **synergy buffs folded into each unit's final `UnitStats`**, `battleSeed` derivation, the
+  re-entry receiver — is the **seam / meta spec**, deliberately out of scope here. BattleSim treats
+  `BattleSetup` as given, its unit stats as final (synergies already applied), and `BattleSetup.Seed` as
+  already the derived battle seed. **BattleSim is synergy-agnostic** — no trait/synergy logic lives in the sim.
+- **Output contract:** `BattleResult` (§10) — outcome, per-unit / structure fates, a scalar `PlayerLifeDamage`
+  for the meta's `chooseNumber` receiver, and the `FinalStateHash`.
+- **What it explicitly does not do:** no persistence, no networking, no file / clock / thread access, no RNG
+  shared with the meta, no mutation of its inputs.
+
+> **Seam/meta spec owes two things this contract depends on** (flagged so they aren't forgotten): where the
+> battle stats / ruleset data live and **how `RulesetHash` is computed** (it scopes leaderboards and is as
+> load-bearing as the sim version), and the exact roster→`BattleSetup` extraction + re-entry receiver.
+
+## 3. Determinism contract
+
+The guarantee: **same `BattleSetup` ⇒ byte-identical `FinalStateHash`, in-process, on the same machine and
+build, across any number of runs.** This is the proven property (spike: 2000 runs → 1 hash) and it is all v1
+needs — each client re-simulates its own battles.
+
+**What is NOT guaranteed in v1:** bit-identical results across *different* machines, even on the same build.
+With `double` math, auto-vectorized reductions (e.g. the separation nudge summing neighbour contributions) and
+ARM-vs-x64 differences can diverge. So **shared replays** ("watch another player's run" fetched from someone
+else) are not reliable until the fixed-point swap lands. Do not rely on cross-machine identity in v1.
+
+- **PRNG — pinned type.** `Pcg32` = PCG XSH-RR 64/32, **copied verbatim** from the engine's
+  `src/TabletopEngine.Core/Rng.cs` (pure `(RngState) → (RngState, uint)`; `RngState` is 16 bytes). No
+  `System.Random` anywhere (its seeded algorithm isn't stable across .NET versions).
+- **Two streams.** `sim` (stream id 1) drives all gameplay randomness (damage variance / crit / any random
+  tiebreak — movement has **none**). `cosmetic` (stream id 2) drives view-only jitter / particles and **never
+  writes simulated state or the hash**. Both seeded from `BattleSetup.Seed`. Proven separate in the spike.
+- **battleSeed derivation (applied by the orchestrator, pinned here):**
+  `BattleSetup.Seed = U64(SHA256(runSeed ‖ round ‖ battleIndex))`, serialized **little-endian** (see below).
+  This keeps the battle's RNG independent of the meta engine's PCG stream, so battles never perturb the meta's
+  byte-identical replays. `Resolve` then seeds its two streams from `BattleSetup.Seed`; it does **not** itself
+  know "round".
+- **Canonical state hash.** SHA-256 over a fixed field order: for each unit in **ascending `SlotIndex`** —
+  `x.Bits, y.Bits, hp, cooldown, targetSlot, alive`; then each structure in ascending `SlotIndex` —
+  `hp, alive`; then `sim.State, sim.Stream, tick`. Fixed layout, no map iteration.
+- **Endianness is explicit.** All byte serialization in the hash **and** in `battleSeed` derivation uses
+  explicit little-endian (`BinaryPrimitives.Write*LittleEndian`), never `BitConverter` (which is machine-endian).
+  This removes endianness as a hidden variable now, while the hash layout is first being pinned — changing it
+  later would re-pin every golden hash.
+- **Float v1 + the swap seam.** All sim arithmetic goes through `Fx` / `Vec2`; all hashing through the one
+  `Hash`. v1 backs `Fx` with `double`. A cross-machine v2 reimplements **only** `Fx`'s internals (a `long` raw
+  at a fixed scale, integer ops, integer `sqrt`) and the hash byte layout; `Resolve` / movement / targeting /
+  combat are untouched.
+- **Float hashing hygiene (double backing).** Before hashing a `double`'s bits: canonicalize **signed zero**
+  (`-0.0` → `+0.0`; they share a value but differ in bits), and **assert no `NaN` / `Inf`** ever enters state
+  (the `StepToward` divide-by-zero is already guarded; make "no NaN in state" an invariant the fuzz checks).
+  These are latent hash-instability bugs that cost nothing to close now.
+- **Iteration order.** Every per-entity loop iterates by ascending `SlotIndex`. Spatial-grid queries sort
+  candidates by `SlotIndex` before use. No `Dictionary` / `HashSet` in simulated state or any gameplay decision.
+- **Same-tick simultaneity (mutual kills).** Damage within a tick accumulates into a per-target `pendingDamage`
+  against an **HP snapshot taken at tick start**; deaths resolve in the death phase *after* all attacks /
+  projectiles for the tick. So two units that each land a lethal blow in the same tick **both die** —
+  order-independent and deterministic.
+
+## 4. Simulation loop
+
+Fixed-dt `Step()`; the sim is unaware of frame rate. `dt = 1 / TickHz` (**default 20 Hz**). The view (later)
+runs an accumulator and interpolates between ticks; headless `Resolve` just calls `Step()` `MaxTicks` times or
+until an end condition. **Ordered operations within one tick:**
+
+1. **Retarget** (only every `RetargetEveryTicks`, default 5, or immediately when the current target died / left
+   leash) — §7.
+2. **Move** toward the current target to within range; apply the movement strategy's separation nudge; clamp to
+   arena and out of structure footprints — §6. Movement is deterministic (no RNG).
+3. **Attack** — for each living unit whose target is in range and whose cooldown is ready: melee applies
+   `pendingDamage` now; ranged spawns a projectile; reset cooldown.
+4. **Projectile resolve** — advance in-flight projectiles; on arrival tick, apply `pendingDamage` (point or AoE)
+   per the projectile rules in §8.
+5. **Death resolution** — apply all `pendingDamage` to the tick-start HP snapshot; mark `hp ≤ 0` dead; dead
+   units leave targeting and free their space next tick.
+6. **End check** — win / lose / draw (§11); at `SuddenDeathTick`, begin the ramp.
+
+## 5. Data model
+
+Units as **flat parallel arrays (SoA)**, not objects — the performance pattern from day one. Per unit:
+`pos: Vec2`, `hp: long`, `cooldown: int`, `targetSlot: int`, `team: int`, `alive: bool`, plus immutable
+per-unit stats resolved from the archetype (`maxHp, atk, range, speed, attackKind, cooldownTicks,
+projectileSpeed, splashRadius`). **HP and damage are `long`** (roguelike multipliers explode past `int`).
+
+Static **structures** are a second SoA (`pos, hp, radius, team, isCastle, alive`, optional weapon stats) — they
+occupy space, can be targeted, and (if armed) attack. `Fx` / `Vec2` are the only numeric types the sim touches
+(§3 seam).
+
+**Spawn headroom.** The unit SoA is **pre-allocated to `UnitCeiling`** so that mid-battle spawning (§8, if in
+scope) is a non-breaking append, not a reallocation — and spawned units get the next free `SlotIndex` in a
+deterministic order. Even if spawning is deferred, pre-allocating keeps the model spawn-ready without a later
+rewrite.
+
+## 6. Movement model — pluggable
+
+`BattleParams.Movement` selects an `IMovementStrategy` with a stable, model-agnostic shape:
+
+```csharp
+interface IMovementStrategy {
+    Vec2 DesiredStep(int i, ReadOnlySpan<Vec2> pos, ReadOnlySpan<int> team,
+                     int targetSlot, Fx stepDist, ArenaBounds arena);
+}
+```
+
+- **v1 = `Free2D`:** steer straight toward the target; stop at `range`; add a **capped separation nudge** from
+  nearby same-team units (so sprites don't fully stack); clamp to arena and out of structure footprints. No
+  boids, no pathfinding, no physics engine, **no RNG**.
+- **Designed-for drop-ins (not built):** `Lane` (x constrained to a column; advance in y) and `Side1D`
+  (movement on one axis). Both are the same `IMovementStrategy` with constrained output — **1-D = constrained
+  2-D, same core.** Nothing in the loop, targeting, or combat may assume 2-D freedom beyond what the strategy
+  returns.
+
+## 7. Targeting
+
+- **Nearest enemy, sticky.** Keep the current target until it dies or leaves a leash radius; only then pick the
+  nearest living enemy (units and attackable structures).
+- **Re-evaluation cadence:** every `RetargetEveryTicks` (default 5), not every tick — avoids flip-flop churn
+  and saves CPU. A target that dies / leaves leash is re-picked immediately, not on cadence.
+- **Deterministic tiebreak by ascending `SlotIndex`** (never by RNG, never by iteration order of a hash set).
+- Nearest is by squared distance (`Vec2.LenSq`, no `sqrt`).
+
+## 8. Combat
+
+- **HP / damage:** `long`. Damage = attacker `atk` (± sim-stream variance / crit if the ruleset defines it),
+  applied as `pendingDamage` per §3 / §4.
+- **Attack cooldowns:** integer tick counters per unit (`cooldownTicks` from stats); an attack fires when
+  `≤ 0`, then resets.
+- **Projectiles:** **homing / guaranteed-hit.** At fire time compute arrival tick =
+  `ceil(distance / projectileSpeed / dt)`; apply damage on that tick. **No per-tick collision detection.**
+  In-flight projectiles are a small SoA (origin, target slot, damage, arrivalTick).
+- **Projectile orphaning (defined rules — determinism and feel):**
+  - If the **target dies before arrival**, the projectile **fizzles** (damage lost). Simplest and the common
+    autobattler choice; avoids retarget ambiguity. (If you later want seeking, that's a ruleset option, not a
+    default.)
+  - A **dead attacker's in-flight projectile still lands** — once fired, a projectile is independent of its
+    source. This is intentional; don't cancel it on shooter death.
+- **AoE / splash:** on arrival, a radius query via the spatial grid (§9) applies damage to all enemies within
+  `splashRadius`, iterated by `SlotIndex`.
+- **Death:** resolved in the tick's death phase (§3 simultaneity). Dead units leave targeting and free their
+  space next tick. A destroyed **castle** ends the battle (§11).
+
+## 9. Scale & performance
+
+- **Unit ceiling 200** (`BattleParams.UnitCeiling`), hard cap; beyond it the orchestrator merges / omits (the
+  meta's concern, but the sim enforces the ceiling defensively, spawns included).
+- **Spatial hash grid** (uniform, cell ≈ max attack / leash range) for nearest-enemy, separation, and AoE
+  queries **above ~100 units**; naive O(n²) is fine below and is the correctness reference the grid is tested
+  against (§12).
+- **Battle-length guards:** soft cap **~30 s (600 ticks @ 20 Hz)** → **sudden-death ramp** (all units take an
+  escalating %-max-HP per tick) → **hard cap** `MaxTicks` (default 1200 = 60 s) forcing a decision. Bounds
+  worst-case headless re-sim time for leaderboard verification.
+
+## 10. Public API & types
+
+```csharp
+// ---- determinism substrate (copied from engine Rng.cs; NOT referenced) ----
+public readonly record struct RngState(ulong State, ulong Stream);
+public static class Pcg32 { /* Seed / Next / NextBelow — verbatim copy */ }
+
+// ---- math seam (v1 = double; v2 = long fixed-point; sim code untouched by the swap) ----
+public readonly struct Fx   { /* +,-,*,/, <,>, Min/Max/Clamp/Sqrt, Bits (signed-zero-canonicalized) */ }
+public readonly struct Vec2 { /* +,-,*Fx, LenSq, StepToward, Clamp */ }
+
+// ---- input contract ----
+public enum MovementModel { Free2D, Lane, Side1D }   // v1 implements Free2D
+public enum TargetingRule { NearestSticky }          // v1
+public enum AttackKind    { Melee, Projectile }
+
+public sealed record UnitStats(                       // resolved from archetype+level+synergies by the seam
+    long MaxHp, long Atk, int CooldownTicks, Fx Range, Fx Speed,
+    AttackKind Attack, Fx ProjectileSpeed, Fx SplashRadius);
+
+public sealed record UnitSpec(
+    int SlotIndex, int Team, Vec2 Pos, string Archetype, int Level, UnitStats Stats);
+
+public sealed record StructureSpec(                   // towers/castle: static, occupy space, have HP
+    int SlotIndex, int Team, Vec2 Pos, Fx Radius, long MaxHp, bool IsCastle,
+    UnitStats? Weapon);                               // null = inert wall; producer/summoner behavior deferred (§14)
+
+public sealed record BattleParams(
+    int TickHz, int MaxTicks, int SuddenDeathTick,
+    Fx ArenaW, Fx ArenaH, int UnitCeiling,
+    MovementModel Movement, TargetingRule Targeting, int RetargetEveryTicks);
+
+public sealed record BattleSetup(                     // Seed is ALREADY the derived battleSeed
+    ulong Seed, string RulesetHash,                   // RulesetHash scopes leaderboards (stats + sim version)
+    ImmutableArray<UnitSpec> Units,
+    ImmutableArray<StructureSpec> Structures,
+    BattleParams Params);
+
+// ---- output contract ----
+public enum BattleOutcome { TeamAWin, TeamBWin, Draw }
+public sealed record UnitFate(int SlotIndex, bool Survived, long RemainingHp, int Kills);
+public sealed record StructureFate(int SlotIndex, bool Survived, long RemainingHp);
+public sealed record BattleResult(
+    BattleOutcome Outcome, int TicksElapsed,
+    ImmutableArray<UnitFate> UnitFates,
+    ImmutableArray<StructureFate> StructureFates,
+    int PlayerLifeDamage,                             // the scalar that re-enters the meta (chooseNumber)
+    string FinalStateHash);
+
+// ---- the sim ----
+public static class BattleSim {
+    public static BattleResult Resolve(BattleSetup setup);         // authoritative; headless; alloc-light
+    public static BattleReplay ResolveTraced(BattleSetup setup);   // + per-tick frames — RENDERING ONLY
+}
+
+// Rendering-only; derived from Resolve; never feeds the authoritative path.
+public sealed record BattleReplay(BattleResult Result, ImmutableArray<TickFrame> Frames);
+```
+
+**Cosmetic event stream:** `ResolveTraced` emits per-tick cosmetic events (Fired / Hit / Died / Spawned) drawn
+from the *cosmetic* PRNG stream for the view's juice. They are **eyes-only**, derived output; they never feed
+back into the sim and are absent from `Resolve` and the hash.
+
+## 11. Outcome rules — approved defaults (tunable placeholders; do NOT block the combat build)
+
+These are balance knobs that can only be tuned well once combat actually runs — and the meta side has the
+engine's `BalanceLab` / fuzz to simulate many full runs and dial them. So: **build to these defaults as
+placeholder constants, expose them for tuning, and do not treat them as a blocker.**
+
+Win / lose / draw (approved):
+
+- **Win for a team** = all enemy **units** dead **and** the enemy **castle** destroyed (or all enemy units dead
+  if that side has no castle).
+- **Loss** = your castle destroyed, or all your units dead (with no castle).
+- **Timeout:** at `SuddenDeathTick` the ramp begins; if `MaxTicks` is reached with both sides alive, decide by
+  greater surviving HP fraction, else `Draw`.
+
+**Outcome → meta life-damage** (the scalar re-entry; approved default):
+on a **loss**, `PlayerLifeDamage = min(LifeCap, ceil(survivingEnemyCount / Divisor))`; on a **win**, `0`.
+
+- **Use surviving-enemy *count*, not HP-weighted power**, for v1 — it's legible to the player ("6 enemies broke
+  through → you take N") and easy to reason about. HP-weighting is an option only if you later want tanky
+  leftovers to hurt more.
+- `LifeCap` and `Divisor` are placeholder constants, tuned later via simulated runs. They set run length and
+  difficulty; nothing about them gates building combat.
+
+## 12. Testing — permanent regression gates
+
+The determinism-spike proofs become **permanent gates**, not one-time checks, run on **every combat change**:
+
+1. **Same setup ⇒ one hash** over N runs (N ≥ 2000), **in-process**.
+2. **Fresh-process reproducibility** — the same setup resolved in two *separate process invocations* yields the
+   same hash. (In-process-only can mask JIT / static-init ordering effects; reloaded replays are fresh
+   processes.)
+3. **Fuzz** M random setups (M ≥ 500), each resolved twice ⇒ every pair identical (reproducible) **and** the set
+   of hashes is highly distinct (input-sensitive).
+4. **Cosmetic-stream separation** — varying cosmetic draws never changes the sim hash.
+5. **Seed sensitivity** — different seeds ⇒ different hash.
+
+Plus a fuzz asserting **no crash / no `NaN` / always terminates within the hard cap** across random setups
+(including structure-only and lopsided compositions), and a **grid-vs-naive equivalence** test (the spatial hash
+must produce the identical hash to the O(n²) reference). **Hash-stability is a gate on every change** — if a
+combat tweak changes a hash, that's expected, but it must still be *stable*, and golden hashes are re-pinned
+deliberately, never silently.
+
+## 13. Build order
+
+1. **Near-empty harness — DONE** (spike: movement + separation + two streams + canonical hash; gates green).
+2. **Real combat** — grow `Resolve` to the §4 loop (HP / cooldowns / attacks / projectiles / AoE / death,
+   structures, `Free2D` strategy, sticky targeting, sudden-death), keeping all §12 gates green at every step;
+   add the spatial grid at the ~100-unit threshold with the equivalence test. Apply the §3 hygiene (little-endian
+   serialization, signed-zero / NaN canonicalization) and the §10 type changes from the spike (per-unit
+   `UnitStats`, `BattleOutcome` enum, `StructureSpec`, extended hash, drop the cosmetic-draws test knob, remove
+   movement jitter, move `battleSeed` derivation to the orchestrator).
+3. **Seam + second-process verification** — roster → `BattleSetup`, the scalar `chooseNumber` receiver, the
+   `RunRecord`; play a full run headless, then **verify in a second process** (meta replay + per-round battle
+   re-sim + outcome cross-check). Leaderboard verifiability demonstrated end to end.
+4. **Rendering last** — a view replays `ResolveTraced` frames; it never feeds the sim.
+
+The **separate game repo** (frozen engine as a submodule, `Pcg32` copied) is scaffolded at step 2/3. The spikes
+proved we never touch engine source, so the split is clean.
+
+## 14. Open / deferred
+
+- **Mid-battle spawning (summoners, unit-producing structures) — SCOPE DECISION.** 9 Kings has summoner units
+  and unit-producing buildings, so for full fidelity this is likely needed. The data model is already
+  spawn-ready (§5 pre-allocation); what's deferred is the mechanism (a spawn op that appends a unit at the next
+  `SlotIndex`, deterministically) and producer behavior on `StructureSpec`. **Decide for v1:** include a minimal
+  spawn mechanism, or ship v1 with a fixed combatant set and add spawning next. This is the one open design call
+  that touches the sim's own model rather than the seam.
+- **Cross-machine fixed-point** — the `Fx` / hash swap; deferred until (and if) server-side or cross-client
+  verification is needed. v1 is client-side, in-process / same-machine reproducible only.
+- **1-D / lane movement models** — the `IMovementStrategy` interface is designed for them now; implementations
+  are deferred. No 2-D-only assumption may block them.
+- **In-battle player input** — out of scope for v1 by decision (pure autobattler). If "abilities you trigger
+  mid-fight" ever return, they'd require an input timeline in the record and are a separate design.
+- **Carry-over unit HP between battles** — out for v1 (HP resets); if added later it changes the re-entry from a
+  scalar to a per-unit receiver sequence (see the architecture doc).
+
+---
+
+## Dependencies & related context (for a fresh repo)
+
+- **Required to build BattleSim v1:** this spec, plus the engine's `Pcg32` + `RngState` source
+  (`src/TabletopEngine.Core/Rng.cs`), **copied** into the new repo (not referenced).
+- **Starting code:** the determinism spike (the near-empty harness: `Fx` / `Vec2` / `Hash` / the `Resolve`
+  loop / the gate tests) is the proven skeleton — carry it over as the starting point rather than rebuilding;
+  this spec formalizes it.
+- **Needed later, not for BattleSim itself:** the engine reference docs (for building the META and the
+  roster→battle seam), and the engine repo attached as a git submodule. BattleSim is engine-agnostic, so the
+  BattleSim-only phase needs none of this.
+- **Still to be written:** the **seam / meta spec** — roster extraction, `RulesetHash` definition, synergy→stats
+  resolution, and the `chooseNumber` re-entry. BattleSim depends on its outputs (§2) but not on building it first.
+
+*Written to the locked decisions above. v1.1 adds: tightened determinism claim (in-process / same-machine),
+explicit little-endian serialization, signed-zero / NaN hash hygiene, defined projectile-orphan-on-death rules,
+spawn-ready data model + a spawning scope decision, synergy-agnostic boundary stated, surviving-enemy-count
+life-damage default, and a fresh-process reproducibility gate.*
