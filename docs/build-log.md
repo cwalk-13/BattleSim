@@ -779,3 +779,93 @@ bit-exact and draw nothing); it is ON only in `MakeSetup` (gates) and the fuzz.
 **Verified by.** `dotnet build -c Release` clean (0 warnings, 0 errors). `dotnet test -c Release` → **74
 passed, 0 failed, 0 skipped**; determinism-gate filter **3/3** runs green, 0 flakes. CLI: seed 7 reproducible
 (`e7ae0f12…`), seed 8 distinct (`e8437aa3…`). Local, 2026-12-26, ARM64 macOS / .NET SDK 10.0.404.
+
+---
+
+## Efficiency gates — per-tick zero-alloc + wall-clock ceiling    (2026-12-26, green)
+
+> A **between-slice hardening pass** (like the "Fx v2" entry, not a numbered slice): it adds two permanent
+> *efficiency* regression tests and **changes no sim source**, so it blocks nothing and moves no golden. The
+> throughput/scaling/grid benchmarks it is the counterpart to are deliberately left for Slice 5 (which now
+> carries their spec). Added on top of Slice 4.
+
+**Summary.** Added `EfficiencyGatesTests.cs` with two permanent gates, in the spirit of the determinism
+gates but guarding *performance*: (A) a **firm, CPU-independent per-tick zero-allocation** gate on the melee
+steady-state tick loop, and (B) a **loose wall-clock safety ceiling** (a 200-unit battle resolves < 2000 ms).
+No library/CLI source changed — the melee hot path was *already* zero-alloc; this locks that property so a
+future slice can't silently break it. The precise BenchmarkDotNet throughput/scaling numbers + the
+grid-vs-naive comparison are intentionally Slice 5's, where the grid gives a baseline to compare against.
+
+**Files added / changed.**
+- library / cli: **none** (no source change — so no behaviour change, no golden re-pin, no hash-layout touch).
+- tests (`tests/Autobattler.Battle.Tests/`): `EfficiencyGatesTests.cs` (NEW, 2 gates + a steady-state helper).
+- docs: this entry; `docs/battlesim-build-plan.md` Slice 5 "perf" section expanded with the deferred
+  BenchmarkDotNet/scaling/grid-vs-naive spec + the projectile-list follow-up (so the Slice 5 agent inherits it).
+
+**Types & public API added / changed.** None. The gates use only the public `BattleSim.Resolve` / `BattleSetup`
+surface and the existing `Scenarios.MakeSetup` (its `units` arg, already present, drives the 200-unit case).
+
+**Tests added.** (76 total, up from 74.)
+- `EfficiencyGatesTests.AllocationGate_MeleeTickLoop_IsZeroAllocPerTick` — builds a **non-terminating** melee
+  steady state (every unit `Atk 0` ⇒ no deaths ⇒ runs the full `MaxTicks`; teams 1.0 apart in x so everyone
+  holds in range and attacks for 0 dmg; same-team units 3.0 apart in y so no separation drift), warms ~200
+  resolves past tier-up, then measures **per-tick marginal** allocation by **differencing** a 500-tick vs a
+  2500-tick resolve of the same steady state (the count-dependent one-time setup/teardown cost cancels),
+  taking the per-count **minimum** across 8 samples (a stray tier recomp can only add bytes). Asserts the
+  marginal is **exactly 0 bytes/tick** via `GC.GetAllocatedBytesForCurrentThread()` (thread-local, exact,
+  CPU-independent → safe as a hard gate). **Verified to have teeth:** temporarily injecting a `new byte[1]`
+  per tick in `Resolve` turned it red with `64000 bytes over 2000 extra ticks (~32.000 bytes/tick)`; reverted.
+- `EfficiencyGatesTests.WallClockCeiling_200UnitBattle_ResolvesWellUnderBudget` — `Scenarios.MakeSetup(7,
+  units:200, ticks:1200)`, warm once (JIT), time the second resolve, assert `< 2000 ms` **and** a well-formed
+  64-hex hash (sanity that it really resolved). The real resolve is ~200–250 ms cold / less warm (measured via
+  CLI differencing against a 1-unit baseline), so the budget is a ~10× catastrophic-regression net, not a
+  precision measure — loose on purpose so a slow CI runner / Debug build never false-fails.
+
+**Determinism & hashes.** All 6 determinism gates + the invariant fuzz **unchanged and green** (no source
+change). **No golden re-pin, no hash-layout change.** The two efficiency gates are additive.
+
+**Decisions & deviations.**
+- **Kept the gates separate** from the 6 determinism gates (own file), since those are "never rewritten per
+  slice" — efficiency gates are a distinct, permanent family (spec §9 / build-plan testing philosophy).
+- **Split robust-vs-noisy, per the efficiency analysis:** the alloc gate (allocation counts don't vary with
+  CPU) is a **hard CI gate**; the wall-clock ceiling is **loose** (far above the real number). The precise
+  throughput/scaling numbers (BenchmarkDotNet at N=50/100/200/500, O(n²) vs grid, >20%-regression alert) and
+  the near-linear **scaling-shape** assertion are **Slice 5**, tracked against a baseline, **not** hard gates —
+  a tight timing gate would re-introduce exactly the flakiness this project already paid for once.
+- **Alloc gate scoped to the melee hot path on purpose.** It is already zero-alloc today; the one per-tick
+  allocator is projectile spawning (below), which is a Slice-5 fix — so covering ranged is deferred until that
+  lands, rather than pinning a known-nonzero number now.
+
+**Gotchas.**
+- The **differencing + per-count-minimum** method is the robust part. Don't "simplify" it to a single warmed
+  `Resolve` measured against an absolute byte ceiling: that ceiling would depend on unit/structure count and
+  on one-time JIT, and would be brittle. Differencing two tick-counts of the *same* setup cancels every
+  count-dependent one-time cost and isolates the loop; the minimum defends against a stray tier-1 recompile
+  landing inside a measured run.
+- The steady-state helper **must stay non-terminating** (`Atk 0`, in range, no deaths) or the two tick-counts
+  resolve different numbers of ticks and the differencing breaks. The test asserts `TicksElapsed == MaxTicks`
+  for both as a guard.
+- `GC.GetAllocatedBytesForCurrentThread()` is **thread-local** — correct here because xunit runs a test on one
+  thread. It counts managed allocations only (fine: the sim is pure managed, no stackalloc in the hot path).
+
+**For the next slice (Slice 5 — spatial grid, guards, perf).**
+- **Extend, don't reinvent** these gates (the build-plan Slice 5 section now spells this out):
+  1. Keep the **per-tick zero-alloc** gate green at **200 units** and **with the grid** — a grid-backed
+     neighbour query must not allocate per tick (watch for a per-query temp list/array; use a reused scratch
+     buffer or a struct enumerator). Feed the strategy the same `SlotIndex`-sorted candidate set so grid ≡
+     naive stays byte-identical.
+  2. **Fix the unbounded `List<Projectile>`** in `BattleSim.Resolve` (appended per shot, resolved shots only
+     flagged `Active=false`, never removed → grows unbounded / reallocs over a long ranged battle). Compact it
+     (e.g. a write-cursor dropping resolved entries) **keeping resolution order byte-identical** so goldens
+     don't move; then **extend the alloc gate to a projectile-heavy steady state**.
+  3. Re-check the **wall-clock ceiling** at 200 units with the grid; raise the 2000 ms budget only if the real
+     number genuinely moves, keeping ~10× headroom.
+  4. Add the **BenchmarkDotNet** harness + **scaling-shape** assertion (near-linear with the grid) as *tracked*
+     measurements, not hard gates.
+- Nothing here touches `Resolve` / `Movement` / the hash, so the Slice 5 baseline is exactly the Slice 4 tree
+  plus this one test file.
+
+**Verified by.** `dotnet build -c Release` clean (0 warnings). `dotnet test -c Release` → **76 passed, 0
+failed, 0 skipped**; also green in Debug (the two gates). Alloc gate proven to fail when a per-tick `new byte[1]`
+is injected (`64000 bytes / 2000 ticks`), then reverted; `git status` clean but for the new test file. 200-unit
+resolve measured ~0.25 s cold via CLI differencing. Local, 2026-12-26, ARM64 macOS / .NET SDK 10.0.404.
