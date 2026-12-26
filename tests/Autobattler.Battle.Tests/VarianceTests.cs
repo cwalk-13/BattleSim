@@ -16,16 +16,18 @@ namespace Autobattler.Battle.Tests;
 /// </summary>
 public class VarianceTests
 {
-    // One attacker (atk 100, fires once) vs a 1000-HP castle it can reach but not destroy in two ticks, so
-    // the castle survives and its RemainingHp == 1000 − (the single rolled hit). Nothing else draws from the
-    // sim stream (attacker speed 0 ⇒ no movement; castle is inert), so the ONLY sim entropy is this one roll.
+    // One attacker (atk 100, fires once) vs a 1000-HP destructible tower it can reach but not destroy, so the
+    // tower survives and its RemainingHp == 1000 − (the single rolled hit). A DESTRUCTIBLE tower (not a
+    // castle: an IsCastle/Indestructible structure takes no damage in the wave-defense model). Nothing else
+    // draws from the sim stream (attacker speed 0 ⇒ no movement; tower is inert), so the ONLY sim entropy is
+    // this one roll.
     private static BattleSetup Hit(ulong seed, int variancePct) => new(
         seed, "variance",
         ImmutableArray.Create(
             new UnitSpec(0, 0, new Vec2(Fx.FromDouble(10), Fx.FromDouble(10)), "atk", 1,
                 new UnitStats(1000, 100, 100, Fx.FromDouble(5), Fx.Zero, AttackKind.Melee, Fx.Zero, Fx.Zero))),
         ImmutableArray.Create(
-            new StructureSpec(0, 1, new Vec2(Fx.FromDouble(13), Fx.FromDouble(10)), Fx.FromDouble(2), 1000, true, null)),
+            new StructureSpec(0, 1, new Vec2(Fx.FromDouble(13), Fx.FromDouble(10)), Fx.FromDouble(2), 1000, false, null)),
         new BattleParams(20, 2, 600, Fx.FromDouble(100), Fx.FromDouble(100), 200,
             MovementModel.Free2D, TargetingRule.NearestSticky, 5, variancePct));
 

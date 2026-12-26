@@ -88,82 +88,28 @@ public class StructureTests
     [Fact]
     public void ArmedTower_KillsUnit_OnComputedArrivalTick()
     {
-        // B's tower (ranged weapon, projSpeed 100) fires on tick 0 at A's unit at dist 12 ⇒
-        // fly = ceil(12 / 100 / 0.05) = ceil(2.4) = 3 ⇒ the shot lands on tick 3. B also has a castle so B is
-        // not "defeated" for lack of units; A has only the one unit, so A is defeated the tick it dies.
+        // A DEFENDER tower (team A, ranged weapon, projSpeed 100) fires on tick 0 at the lone ATTACKER unit
+        // (team B) at dist 12 ⇒ fly = ceil(12 / 100 / 0.05) = ceil(2.4) = 3 ⇒ the shot lands on tick 3. The
+        // attacker is harmless/static (no Capital ⇒ it just holds); when it dies the wave is cleared.
         static BattleSetup Scenario(int maxTicks) => Setup(maxTicks,
-            units: new[] { U(0, 0, 50, 38, Melee(hp: 100, atk: 0, cd: 5)) },     // static, harmless target
+            units: new[] { U(0, 1, 50, 38, Melee(hp: 100, atk: 0, cd: 5)) },     // attacker (team B), static harmless
             structs: new[]
             {
-                S(0, 1, 50, 50, radius: 2, hp: 1000, castle: false, weapon: WeaponRanged(atk: 1000, cd: 1000, projSpeed: 100, range: 200)),
-                S(1, 1, 50, 50, radius: 1, hp: 100000, castle: true),           // keeps team B undefeated
+                S(0, 0, 50, 50, radius: 2, hp: 1000, castle: false,
+                  weapon: WeaponRanged(atk: 1000, cd: 1000, projSpeed: 100, range: 200)),   // defender tower (team A)
             });
 
-        // Stop BEFORE arrival (ticks 0,1,2): the shot has not landed, the unit is alive.
+        // Stop BEFORE arrival (ticks 0,1,2): the shot has not landed, the attacker is alive.
         var before = BattleSim.Resolve(Scenario(3));
         Assert.Equal(3, before.TicksElapsed);
         Assert.True(UFate(before, 0).Survived);
 
-        // Past arrival: the unit dies exactly on tick 3 ⇒ team A defeated ⇒ TeamBWin, 4 ticks elapsed.
+        // Past arrival: the attacker dies exactly on tick 3 ⇒ wave cleared ⇒ Cleared, 4 ticks elapsed.
         var after = BattleSim.Resolve(Scenario(6));
-        Assert.Equal(BattleOutcome.TeamBWin, after.Outcome);
+        Assert.Equal(BattleOutcome.Cleared, after.Outcome);
         Assert.Equal(4, after.TicksElapsed);
-        Assert.False(UFate(after, 0).Survived);
+        Assert.Equal(UnitDisposition.Killed, UFate(after, 0).Disposition);
         Assert.Equal(0L, UFate(after, 0).RemainingHp);
-    }
-
-    // --- a destroyed castle is an immediate loss, even with units still alive ----------------------
-
-    [Fact]
-    public void CastleDestroyed_IsImmediateLoss_EvenWithUnitsAlive()
-    {
-        // B's destroyer (atk 100) is in range of A's castle (hp 100) and levels it on tick 0. A still has a
-        // living (far, harmless) unit — proving it is the CASTLE loss, not a unit wipe, that ends the battle.
-        var r = BattleSim.Resolve(Setup(10,
-            units: new[]
-            {
-                U(0, 0, 500, 500, Melee(hp: 100, atk: 0, cd: 5)),        // A's surviving unit (far)
-                U(1, 1, 54, 50, Melee(hp: 1000, atk: 100, cd: 5, range: 2)),
-            },
-            structs: new[]
-            {
-                S(0, 0, 50, 50, radius: 3, hp: 100, castle: true),       // A's castle (destroyed tick 0)
-            }));
-
-        Assert.Equal(BattleOutcome.TeamBWin, r.Outcome);
-        Assert.Equal(1, r.TicksElapsed);
-        Assert.Equal(1, r.PlayerLifeDamage);               // min(20, ceil(1 surviving enemy unit / 2)) = 1
-
-        var castle = SFate(r, 0);
-        Assert.False(castle.Survived);
-        Assert.Equal(0L, castle.RemainingHp);
-
-        Assert.True(UFate(r, 0).Survived);                 // A's unit is still alive — the castle ended it
-    }
-
-    // --- units wiped but the castle stands ⇒ the battle does NOT end on the wipe tick --------------
-
-    [Fact]
-    public void CastleStands_UnitsWiped_BattleContinuesPastWipe()
-    {
-        // B kills A's only unit on tick 0, but A's castle (far, huge HP) still stands, so A is NOT defeated by
-        // the unit wipe. B is static and can never reach the far castle, so the battle runs to the hard cap —
-        // proving unit-wipe alone does not end a battle while a castle survives (spec §11).
-        const int maxTicks = 5;
-        var r = BattleSim.Resolve(Setup(maxTicks,
-            units: new[]
-            {
-                U(0, 0, 50, 50, Melee(hp: 10, atk: 0, cd: 5)),           // A's fragile unit (dies tick 0)
-                U(1, 1, 52, 50, Melee(hp: 1000, atk: 100, cd: 5, range: 2)),
-            },
-            structs: new[]
-            {
-                S(0, 0, 900, 900, radius: 3, hp: 100000, castle: true),  // A's castle — far, survives
-            }));
-
-        Assert.Equal(maxTicks, r.TicksElapsed);            // ran full: the wipe (tick 0) did NOT end it
-        Assert.True(SFate(r, 0).Survived);                 // castle stood
-        Assert.False(UFate(r, 0).Survived);                // A's unit was wiped
     }
 
     // --- footprint: a living unit never ends inside a living structure's disc ----------------------
@@ -237,7 +183,7 @@ public class StructureTests
                 S(1, 0, 50, 52, radius: 1, hp: 5, castle: false),        // friendly, dist 2 ⇒ spared
             }));
 
-        Assert.Equal(BattleOutcome.TeamAWin, r.Outcome);
+        Assert.Equal(BattleOutcome.Cleared, r.Outcome);    // all attacker units killed by the splash ⇒ cleared
         Assert.Equal(3, r.TicksElapsed);                   // landed tick 2 ⇒ 3 ticks
         Assert.False(UFate(r, 1).Survived);                // target unit
         Assert.False(SFate(r, 0).Survived);                // enemy wall destroyed by splash

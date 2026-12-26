@@ -127,13 +127,12 @@ synergies) or stop mattering.
 
 ## B. Open fidelity questions — resolve before locking the combat model
 
-1. **Win-condition model (the big one).** 9 Kings = **clear the wave to survive / lose a life when an enemy
-   reaches the Capital** (asymmetric wave-defense, no enemy castle). Our spec §11 currently = symmetric enemy-
-   castle destruction. **Reconcile the spec to the reach-the-Capital model.** This also reframes the Slice-5
-   **sudden-death** question: with no enemy castle, a stalemate is "surviving attackers that can't reach the
-   Capital, defenders can't finish them," so ramping **units/attackers** (not a nonexistent enemy castle) is the
-   natural resolution — revisit the earlier "ramp units + castle" guidance against this model. This is exactly
-   the **pluggable win-condition seam** called out in the scope discussion.
+1. **Win-condition model (the big one). — ✅ RESOLVED in spec v1.4 (combat-model reconciliation).** 9 Kings =
+   **clear the wave to survive / lose a life when an enemy reaches the Capital** (asymmetric wave-defense, no
+   enemy castle). Spec §11 was symmetric enemy-castle destruction; it is now the reach-the-Capital model:
+   `BattleOutcome { Cleared, Breached }`, an indestructible defender Capital, `PlayerLifeDamage = breachCount`,
+   no draw (see spec §11 + §4 breach phase). The Slice-5 **sudden-death** ramp is reframed accordingly (ramp
+   all living mobile units both sides, never the Capital/towers) and is built in Slice 5.
 2. **Targeting within/across lanes.** Nearest? front-most in lane? Can units/towers hit adjacent rows or only
    their own? How does the Capital pick targets? (Affects the Free2D-vs-Lane choice in §6.)
 3. **Enemy entry:** one fixed side or several? Strict rows/lanes or can units cross rows?

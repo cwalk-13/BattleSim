@@ -4,6 +4,13 @@ Scope: the **BattleSim library** (v1, pre-rendering), built to `battlesim-spec.m
 end-to-end leaderboard verification are a **separate plan** (they touch the engine + a not-yet-written
 seam/meta spec); pointers at the end.
 
+> **Combat model reconciled to asymmetric wave-defense (spec v1.4; see `docs/build-log.md`).** The original
+> Slice-1/Slice-3 "win / lose / draw" + "castle-destroyed = loss" wording below describes what those slices
+> built *at the time*; the win model is now **wave-defense** — `BattleOutcome { Cleared, Breached }`, an
+> **indestructible** defender Capital (breach objective, not a destructible castle), and
+> `PlayerLifeDamage = breachCount` with no draw. Read spec §11 for the current rules; the per-slice outcome
+> descriptions here are kept as historical record, not current truth.
+
 **How to run it:** one Claude Code session per slice. A slice is complete only when its tests are green *and*
 you've reviewed them. Don't start the next slice until the current one's gates pass. Keep the spec + background
 docs in the Project (or repo `docs/`) so each session has context. **When a slice is complete, append a dated

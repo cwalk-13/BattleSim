@@ -5,8 +5,10 @@ using System.Security.Cryptography;
 namespace Autobattler.Battle;
 
 /// <summary>
-/// The deterministic battle resolver. Slice 1 grows the near-empty harness into the §4 tick loop for
-/// melee combat: retarget → move → attack → (projectile-resolve: Slice 2) → death → end-check.
+/// The deterministic battle resolver. The §4 tick loop, as reconciled to the asymmetric wave-defense model
+/// (spec §11, reference §B.1): retarget → move → attack → projectile-resolve → death → breach → end-check.
+/// Team A (0) defends a Capital; team B (1) is the attacking wave that advances on it and breaches on arrival
+/// (one life lost per breach). With no Capital present the attackers fall back to nearest-enemy pursuit.
 /// </summary>
 /// <remarks>
 /// Guarantee: the same <see cref="BattleSetup"/> ⇒ a byte-identical <c>FinalStateHash</c>, in-process, on
@@ -21,9 +23,13 @@ namespace Autobattler.Battle;
 /// </remarks>
 public static class BattleSim
 {
-    // §11 life-damage placeholder constants (tunable later via simulated runs; do NOT gate combat on these).
-    private const int LifeCap = 20;
-    private const int LifeDivisor = 2;
+    // Wave-defense roles (spec §11, reference §B.1): the battle is asymmetric. Team A (0) is the DEFENDER /
+    // "the player" — it owns the Capital and loses a life per breach. Team B (1) is the attacking WAVE — its
+    // units advance toward the Capital and breach it on arrival. Hardcoded for v1 (a future general-sim config
+    // seam, noted — not built). With no Capital present (the determinism gates / fuzz / symmetric unit
+    // battles) attackers simply fall back to nearest-enemy pursuit, so those paths are byte-unchanged.
+    private const int DefenderTeam = 0;
+    private const int AttackerTeam = 1;
 
     // ⚠ JIT-SHAPE GUARD — do NOT inline arithmetic into constructor/method arguments in hot loops.
     // A .NET 10 ARM64 optimized-codegen defect clobbers an inline arithmetic argument (observed: `i % 2`
@@ -84,6 +90,7 @@ public static class BattleSim
         var sRadius   = new Fx[m];
         var sTeam     = new int[m];
         var sIsCastle = new bool[m];
+        var sInvuln   = new bool[m];              // indestructible (incl. the Capital): never targeted/damaged
         var sWeapon   = new UnitStats?[m];
         var sAlive    = new bool[m];
         var sCooldown = new int[m];
@@ -92,11 +99,21 @@ public static class BattleSim
         for (int i = 0; i < m; i++)
         {
             var s = structs[sOrder[i]];
+            bool invuln = s.Indestructible || s.IsCastle;    // hoisted — JIT-SHAPE GUARD; Capital ⇒ indestructible
             sPos[i] = s.Pos; sHp[i] = s.MaxHp; sRadius[i] = s.Radius; sTeam[i] = s.Team;
-            sIsCastle[i] = s.IsCastle; sWeapon[i] = s.Weapon; sAlive[i] = s.MaxHp > 0;
+            sIsCastle[i] = s.IsCastle; sInvuln[i] = invuln; sWeapon[i] = s.Weapon;
+            sAlive[i] = invuln || s.MaxHp > 0;               // an invulnerable structure stands regardless of HP
             sCooldown[i] = 0; sTarget[i] = -1; sExtSlot[i] = s.SlotIndex;
         }
         var sPending = new long[m];
+
+        // The Capital (wave-defense objective, spec §11): the defender's first (lowest-SlotIndex) castle, if
+        // any. Attackers advance toward it and breach on reaching its Radius; it is indestructible (sInvuln).
+        // No Capital ⇒ attackers fall back to nearest-enemy pursuit and nothing can be breached.
+        int capital = -1;
+        for (int s = 0; s < m; s++)
+            if (sTeam[s] == DefenderTeam && sIsCastle[s]) { capital = s; break; }
+        int breaches = 0;
 
         var sim      = Pcg32.Seed(setup.Seed, 1);     // gameplay stream (id 1)
         var cosmetic = Pcg32.Seed(setup.Seed, 2);     // view-only (id 2); must NOT affect the hash
@@ -104,6 +121,7 @@ public static class BattleSim
         var pending = new long[n];
         var killer  = new int[n];
         var next    = new Vec2[n];
+        var disp    = new UnitDisposition[n];     // default Survived (enum 0); set Killed on death, Breached on breach
 
         // In-flight projectiles (spec §8): homing / guaranteed-hit, resolved on their arrival tick. An
         // ordered List (never a map) keyed by insertion order (tick, ascending shooter SlotIndex) keeps
@@ -130,7 +148,7 @@ public static class BattleSim
                 int t = targetSlot[i];
                 bool stale = TargetStale(t, team[i], n, alive, team, sAlive, sTeam);
                 if (stale || tick % p.RetargetEveryTicks == 0)
-                    targetSlot[i] = NearestTarget(pos[i], team[i], pos, team, alive, sPos, sTeam, sAlive, n);
+                    targetSlot[i] = NearestTarget(pos[i], team[i], pos, team, alive, sPos, sTeam, sAlive, sInvuln, n);
             }
             for (int s = 0; s < m; s++)
             {
@@ -156,7 +174,12 @@ public static class BattleSim
                 Vec2 target;
                 Fx   stopAt;
                 bool hasTarget;
-                if (t < 0)                                       // no enemy: hold position
+                if (team[i] == AttackerTeam && capital >= 0)     // wave-defense: attackers advance to the Capital,
+                {                                                // stopAt 0 ⇒ press into it; the footprint clamp
+                    hasTarget = true; target = sPos[capital];    // halts them at its Radius, where phase 6 breaches.
+                    stopAt = Fx.Zero;                            // (Attack target — targetSlot — is unchanged: they
+                }                                                //  still fire at any enemy that enters range en route.)
+                else if (t < 0)                                  // no enemy / no Capital: hold position
                 {
                     hasTarget = false; target = pos[i]; stopAt = Fx.Zero;
                 }
@@ -301,7 +324,7 @@ public static class BattleSim
                     }
                     for (int es = 0; es < m; es++)
                     {
-                        if (!sAlive[es] || sTeam[es] == st) continue;
+                        if (!sAlive[es] || sInvuln[es] || sTeam[es] == st) continue;   // invulnerable structures take no splash
                         if (!WithinRadius(center, sPos[es], splash)) continue;
                         sPending[es] += pr.Damage;
                     }
@@ -316,16 +339,37 @@ public static class BattleSim
                 if (hp[i] <= 0)
                 {
                     alive[i] = false;
+                    disp[i]  = UnitDisposition.Killed;               // combat death — the defense working
                     if (killer[i] >= 0) kills[killer[i]]++;
                 }
             }
             // structures take their pending damage against the same tick-start snapshot (sHp written ONLY here,
             // so it is the snapshot — mirrors units). A destroyed structure frees its footprint next tick.
+            // Invulnerable structures (the Capital / indestructible towers) never take damage, so they are
+            // never a pending target — the guard is belt-and-suspenders.
             for (int s = 0; s < m; s++)
             {
-                if (!sAlive[s] || sPending[s] == 0) continue;
+                if (!sAlive[s] || sInvuln[s] || sPending[s] == 0) continue;
                 sHp[s] -= sPending[s];
                 if (sHp[s] <= 0) sAlive[s] = false;
+            }
+
+            // 6 — BREACH (wave-defense §11): a LIVING attacker that reached the Capital's Radius this tick is
+            // removed and costs one life. After death, so an attacker the defense killed this same tick counts
+            // as Killed, not a breach. Ascending SlotIndex ⇒ the count is order-independent. (No Capital ⇒ no
+            // breach possible.)
+            if (capital >= 0)
+            {
+                Vec2 capPos = sPos[capital];
+                Fx   capR   = sRadius[capital];
+                for (int i = 0; i < n; i++)
+                {
+                    if (!alive[i] || team[i] != AttackerTeam) continue;
+                    if (!WithinRadius(capPos, pos[i], capR)) continue;
+                    alive[i] = false;
+                    disp[i]  = UnitDisposition.Breached;
+                    breaches++;
+                }
             }
 
             // cooldowns tick down for the living (even out-of-range units stay "loaded" and fire on arrival).
@@ -335,23 +379,24 @@ public static class BattleSim
             // cosmetic draws prove stream separation: never touch the hash (gate 4).
             for (int c = 0; c < setup.CosmeticDrawsPerTick; c++) (cosmetic, _) = Pcg32.Next(cosmetic);
 
-            // 6 — END CHECK (spec §11): a team is defeated when its castle is destroyed (even with units still
-            // alive), or — having no castle — when all its units are dead. A destroyed castle ends it NOW.
-            bool aDefeated = Defeated(0, team, alive, sTeam, sAlive, sIsCastle);
-            bool bDefeated = Defeated(1, team, alive, sTeam, sAlive, sIsCastle);
-            if (aDefeated || bDefeated) { elapsed = tick + 1; break; }
+            // 7 — END CHECK (wave-defense §11): the battle resolves when the attacking wave is gone — no
+            // living AttackerTeam units remain (each was Killed by the defense or Breached on reaching the
+            // Capital). No symmetric castle/annihilation rule: defender losses never end the fight, so every
+            // attacker that can breach is given the chance to, and the breach count is complete.
+            int attackersAlive = 0;
+            for (int i = 0; i < n; i++) if (alive[i] && team[i] == AttackerTeam) attackersAlive++;
+            if (attackersAlive == 0) { elapsed = tick + 1; break; }
         }
 
-        var outcome = DecideOutcome(team, alive, hp, stats, sTeam, sAlive, sIsCastle, out int survivingTeamB);
-        int life = outcome == BattleOutcome.TeamBWin
-            ? Math.Min(LifeCap, CeilDiv(survivingTeamB, LifeDivisor))
-            : 0;                                                      // win / draw ⇒ 0 (§11; draw is a placeholder)
+        // Outcome (wave-defense §11): the breach count IS the life damage; Cleared ⟺ zero breaches.
+        var outcome = breaches > 0 ? BattleOutcome.Breached : BattleOutcome.Cleared;
+        int life = breaches;
 
         var fates = ImmutableArray.CreateBuilder<UnitFate>(n);
         for (int i = 0; i < n; i++)
         {
             long remainingHp = alive[i] ? hp[i] : Math.Max(0, hp[i]);    // hoisted — JIT-SHAPE GUARD (ctor arg)
-            fates.Add(new UnitFate(extSlot[i], alive[i], remainingHp, kills[i]));
+            fates.Add(new UnitFate(extSlot[i], disp[i], remainingHp, kills[i]));
         }
 
         var sFates = ImmutableArray.CreateBuilder<StructureFate>(m);
@@ -366,57 +411,6 @@ public static class BattleSim
                                       Hash(pos, hp, cooldown, targetSlot, alive, sHp, sAlive, sim, elapsed));
         return (result, state);
     }
-
-    /// <summary>
-    /// Outcome (spec §11). A team is <see cref="Defeated"/> when its castle is destroyed, or — with no castle
-    /// — all its units are dead. Both defeated ⇒ Draw; exactly one ⇒ the other wins. Timeout with neither
-    /// defeated ⇒ the greater surviving UNIT-HP fraction (structures do not count toward the fraction in v1),
-    /// else Draw. <paramref name="survivingTeamB"/> = surviving enemy UNIT count for <c>PlayerLifeDamage</c>.
-    /// </summary>
-    private static BattleOutcome DecideOutcome(
-        int[] team, bool[] alive, long[] hp, UnitStats[] stats,
-        int[] sTeam, bool[] sAlive, bool[] sIsCastle, out int survivingTeamB)
-    {
-        long aHp = 0, bHp = 0, aMax = 0, bMax = 0;
-        int bAliveUnits = 0;
-        for (int i = 0; i < team.Length; i++)
-        {
-            if (team[i] == 0) { aMax += stats[i].MaxHp; if (alive[i]) aHp += hp[i]; }
-            else              { bMax += stats[i].MaxHp; if (alive[i]) { bHp += hp[i]; bAliveUnits++; } }
-        }
-        survivingTeamB = bAliveUnits;
-
-        bool aDef = Defeated(0, team, alive, sTeam, sAlive, sIsCastle);
-        bool bDef = Defeated(1, team, alive, sTeam, sAlive, sIsCastle);
-        if (aDef && bDef) return BattleOutcome.Draw;
-        if (bDef)         return BattleOutcome.TeamAWin;
-        if (aDef)         return BattleOutcome.TeamBWin;
-
-        // Timeout, neither defeated: greater surviving UNIT-HP fraction. Compare aHp/aMax vs bHp/bMax by
-        // cross-multiplication in Int128 — no float, fully deterministic, overflow-safe for roguelike HP.
-        // A side with no units has that denominator 0; if both are 0 (castles only) the cross is 0 == 0 ⇒ Draw.
-        Int128 aCross = (Int128)aHp * bMax;
-        Int128 bCross = (Int128)bHp * aMax;
-        if (aCross > bCross) return BattleOutcome.TeamAWin;
-        if (bCross > aCross) return BattleOutcome.TeamBWin;
-        return BattleOutcome.Draw;
-    }
-
-    /// <summary>A team is defeated (spec §11): if it HAS at least one castle, when every one of its castles is
-    /// destroyed (even with units still alive); otherwise when all of its units are dead.</summary>
-    private static bool Defeated(int teamId, int[] team, bool[] alive, int[] sTeam, bool[] sAlive, bool[] sIsCastle)
-    {
-        bool hasCastle = false, castleAlive = false;
-        for (int s = 0; s < sTeam.Length; s++)
-            if (sTeam[s] == teamId && sIsCastle[s]) { hasCastle = true; if (sAlive[s]) castleAlive = true; }
-        if (hasCastle) return !castleAlive;
-
-        for (int i = 0; i < team.Length; i++)
-            if (team[i] == teamId && alive[i]) return false;     // a living unit ⇒ not defeated
-        return true;                                             // no castle and no living units ⇒ defeated
-    }
-
-    private static int CeilDiv(int a, int b) => (a + b - 1) / b;
 
     /// <summary>Ceil of a non-negative fixed-point value to an int (integer-only; no float).</summary>
     private static int CeilToInt(Fx v)
@@ -446,7 +440,7 @@ public static class BattleSim
     /// slot, <c>[n, n+m)</c> = structure <c>(handle − n)</c>, <c>−1</c> = no enemy. (With no structures this
     /// is byte-for-byte the old unit-only nearest, so pre-Slice-3 behaviour/hashes are unchanged.)</summary>
     private static int NearestTarget(Vec2 from, int fromTeam, Vec2[] pos, int[] team, bool[] alive,
-                                     Vec2[] sPos, int[] sTeam, bool[] sAlive, int n)
+                                     Vec2[] sPos, int[] sTeam, bool[] sAlive, bool[] sInvuln, int n)
     {
         int best = -1;
         long bestD = long.MaxValue;
@@ -456,9 +450,9 @@ public static class BattleSim
             long d = (pos[k] - from).LenSq.Raw;
             if (d < bestD) { bestD = d; best = k; }
         }
-        for (int s = 0; s < sPos.Length; s++)         // then structures (ascending SlotIndex)
+        for (int s = 0; s < sPos.Length; s++)         // then DESTRUCTIBLE structures (ascending SlotIndex)
         {
-            if (!sAlive[s] || sTeam[s] == fromTeam) continue;
+            if (!sAlive[s] || sInvuln[s] || sTeam[s] == fromTeam) continue;  // invulnerable (Capital/tower) never targeted
             long d = (sPos[s] - from).LenSq.Raw;
             if (d < bestD) { bestD = d; best = n + s; }
         }

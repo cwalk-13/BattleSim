@@ -869,3 +869,110 @@ change). **No golden re-pin, no hash-layout change.** The two efficiency gates a
 failed, 0 skipped**; also green in Debug (the two gates). Alloc gate proven to fail when a per-tick `new byte[1]`
 is injected (`64000 bytes / 2000 ticks`), then reverted; `git status` clean but for the new test file. 200-unit
 resolve measured ~0.25 s cold via CLI differencing. Local, 2026-12-26, ARM64 macOS / .NET SDK 10.0.404.
+
+---
+
+## Combat-model reconciliation — asymmetric wave-defense    (2026-12-26, green & reviewed)
+
+> **Not a numbered slice:** a cross-cutting correction landed **before Slice 5** (it is *Pass 1* of the
+> Slice-5 session; *Pass 2* is the grid/perf slice itself). It settles the **§B.1 win-condition fidelity
+> flag** the spec told us to reconcile before locking the combat model.
+
+**Summary.** Replaced the symmetric enemy-castle win/lose/draw model (Slices 1/3) with 9 Kings' **asymmetric
+wave-defense**: team A (0) is the defender and owns an **indestructible Capital** (its `IsCastle` structure);
+team B (1) is the attacking wave; an attacker that reaches the Capital's `Radius` **breaches** (removed, +1
+life). Outcome is `Cleared` / `Breached` (no draw); `PlayerLifeDamage = breachCount`.
+
+**Files added / changed.**
+- library (`src/Autobattler.Battle/`):
+  - `Types.cs` — `BattleOutcome {TeamAWin,TeamBWin,Draw}` → `{Cleared,Breached}`; new `enum UnitDisposition
+    {Survived,Killed,Breached}`; `UnitFate` now carries `Disposition` (keeps a computed
+    `Survived => Disposition==Survived`); `StructureSpec` gains `bool Indestructible = false` (appended
+    defaulted param — existing call sites unchanged).
+  - `BattleSim.cs` — roles (`DefenderTeam=0`/`AttackerTeam=1`); structure invulnerability
+    (`sInvuln = IsCastle || Indestructible`, folded into alive / target / AoE / death); Capital detection;
+    attacker→Capital movement objective (`stopAt=0`, fallback to nearest-enemy when no Capital); new **breach
+    phase** (loop step 6); end-check rewritten to "no living attacker *units* remain" (+ `MaxTicks`); outcome
+    = `breaches>0 ? Breached : Cleared`, `life = breaches`. Deleted `DecideOutcome` / `Defeated` / `CeilDiv`
+    and the `LifeCap` / `LifeDivisor` consts.
+- tests (`tests/Autobattler.Battle.Tests/`): new `WaveDefenseTests.cs` (5 tests); `CombatTests` /
+  `StructureTests` / `ProjectileTests` / `VarianceTests` reframed; `GoldenHashTests` CastleFall → CapitalBreach
+  (re-pinned).
+- docs: `battlesim-spec.md` → **v1.4** (§4 breach phase; §5 invuln structures; §7 attacker objective +
+  invuln-never-targeted; §8 Capital indestructible; §10 output types + the Slice-4 `DamageVariancePct` that
+  was missing; **§11 fully rewritten**); `9-kings-reference.md` §B.1 marked ✅ resolved;
+  `battlesim-build-plan.md` reconciliation banner.
+
+**Types & public API added / changed.** Output contract moved from `{TeamAWin,TeamBWin,Draw}` +
+`UnitFate(bool Survived,…)` to `{Cleared,Breached}` + `UnitDisposition {Survived,Killed,Breached}` +
+`UnitFate(UnitDisposition Disposition,…)` (with the `Survived` convenience); `StructureSpec` + `bool
+Indestructible`.
+
+**Tests added / changed + key asserts.**
+- `WaveDefenseTests.AttackerInsideCapital_BreachesTick0_CostsOneLife` — `Breached`, life 1, tick 1, unit
+  `Breached`, Capital `Survives` @ MaxHp.
+- `…MultipleAttackersBreach_LifeDamageEqualsCount` — 3 inside Capital ⇒ life == 3, all `Breached`.
+- `…DefenseKillsAttacker_BeforeBreach_IsCleared` — one-shot defender ⇒ `Cleared`, life 0, attacker `Killed`
+  (death resolves before breach).
+- `…IndestructibleTower_NeverTargetedOrDamaged` — attacker whose only enemy is an invuln tower finds no
+  target, never attacks; tower @ MaxHp; `Cleared`; runs to cap.
+- `…AttackerAdvancesToCapital_ThenBreaches` — advances 6→3 at speed 1, breaches **tick 3 ⇒ 4 elapsed**
+  (fixed-point step truncation makes each step a hair under 1.0, so +1 tick vs the exact 3).
+- `CombatTests` — OneVsOne / MutualKill now assert `Cleared` + dispositions; the 4 symmetric-outcome tests
+  replaced by `NoCapital_DefenderKilled_AttackerSurvives_IsCleared_NoLifeLost` (surviving attacker, no Capital
+  ⇒ `Cleared`, life 0) and `NoCapital_HarmlessStalemate_IsCleared_BothSurvive` (timeout ⇒ `Cleared`, both
+  Survive). CooldownTiming unchanged.
+- `StructureTests` — `ArmedTower_KillsUnit…` **flipped** (unit = attacker team 1, tower = defender team 0) so
+  an attacker exists for the end-check; asserts `Cleared`. `Aoe_HitsEnemyStructure…` asserts `Cleared`.
+  `CastleDestroyed` / `CastleStands` **deleted** (mechanic retired). DestroyTower / Footprint / NearestTarget /
+  StructureFates unchanged.
+- `ProjectileTests.RangedKill…` asserts `Cleared`; everything else unchanged.
+- `VarianceTests.Hit` target changed from an `IsCastle` structure (now invulnerable) to a **destructible
+  tower** — same 900 / ±50 % band numbers; the variance capability is unchanged.
+
+**Determinism & hashes.** 6 determinism gates + efficiency gates + invariant fuzz all green. **Hash byte
+layout UNCHANGED** (structures still hash `{hp, alive}`; an indestructible structure just hashes a constant
+`hp=MaxHp, alive=true`). Golden re-pins:
+- `OneVsOneGolden` / `MutualKillGolden` — **UNCHANGED** (`13f3…1484` / `1d4e…459c`): both are Capital-free, so
+  attackers fall back to nearest-enemy pursuit — byte-identical trajectory + combat to Slice 4; only their
+  asserted *outcome label* changed, which the hash never encoded.
+- `CastleFall` → **`CapitalBreach`** (one attacker advances into an indestructible Capital and breaches):
+  **`1544f53b5efb04929de6126bfd33f727b152eed2c1a67db7acf541ac372eae8e`**. Justification: the old scenario
+  destroyed a castle (mechanic retired); the new one pins the structure block for an **indestructible**
+  structure + a breached attacker. (prior CastleFall `80db…b3e8`.)
+
+**Decisions & deviations.**
+- `IsCastle ⟹ invulnerable` is **team-agnostic** (any `IsCastle`, any team, takes no damage); the breach
+  *objective* is team-0-specific (`sTeam==DefenderTeam && IsCastle`). The `Indestructible` flag forces
+  invulnerability for non-castle structures too. This is exactly why `VarianceTests` (which used a team-1
+  castle as a damage bag) had to switch to a destructible tower.
+- **No Capital ⇒ nearest-enemy fallback for attackers.** Keeps every Capital-free setup (all determinism gates
+  + fuzz + `Scenarios`) byte-identical to the symmetric era, so the gates needed no change and the two melee
+  goldens held.
+- **End condition = wave state only.** Ends the tick no team-1 *unit* is alive (or `MaxTicks`); defender losses
+  never end it. Breach runs *after* death, so an attacker killed this tick does not also breach.
+- `PlayerLifeDamage = breachCount` exactly (`LifeCap` / `Divisor` retired); a life *pool / cap* is the meta's
+  concern at re-entry.
+
+**Gotchas.**
+- The `UnitFate.Survived` computed property (`== Survived`) was deliberately kept so the existing `.Survived`
+  assertions still compile and mean "alive at end" — only the enum-*outcome* references broke compilation,
+  which localized the test churn.
+- `VarianceTests` was the one non-obvious casualty of `IsCastle ⟹ invulnerable`; nothing else in the suite
+  used a castle as a damage target.
+- Advancing-breach tick is +1 vs the exact hand-count (fixed-point step truncation). Use start-inside geometry
+  when you want an exact tick-0 breach assertion.
+
+**For the next slice (Slice 5 — grid / perf = Pass 2).**
+- Baseline is exactly this tree. The grid must stay **byte-identical** to the naive reference — the two melee
+  goldens + `CapitalBreach` are the stability anchors.
+- Build the **sudden-death ramp** to the *reframed* rule (spec §11): ramp **all living mobile units, both
+  sides**, never the Capital / towers.
+- The unbounded `List<Projectile>` compaction + per-tick alloc-gate extension (from the Efficiency-gates entry
+  above) are still open.
+- `SpawnSpec` / mid-battle spawning is **Slice 6** (`docs/battlesim-summoning-spec.md`), untouched here.
+
+**Verified by.** `dotnet build -c Release` clean (0 warnings). `dotnet test -c Release` → **77 passed, 0
+failed, 0 skipped** (incl. all 6 determinism gates, efficiency gates, invariant fuzz). CapitalBreach golden
+captured via a throwaway console probe against the library, then deleted. Local, 2026-12-26, ARM64 macOS /
+.NET 10.
