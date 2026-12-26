@@ -128,13 +128,38 @@ guards (soft cap → sudden-death ramp → hard cap); `UnitCeiling` enforcement;
   ramp applies escalating damage.
 - **Ceiling:** `UnitCeiling` enforced deterministically.
 - **Perf assertion:** a 200-unit battle resolves within a target budget (assert a wall-time / ticks-per-second
-  ceiling so perf regressions **fail CI**).
+  ceiling so perf regressions **fail CI**). **Two efficiency gates already exist** (added between Slice 4 and
+  Slice 5, see `docs/build-log.md` "Efficiency gates"): a firm **per-tick zero-allocation** gate and a loose
+  **wall-clock ceiling** (200 units < 2000 ms). Slice 5 should *extend*, not reinvent them:
+  - Keep the per-tick zero-alloc gate green **at 200 units and with the grid**, and once the projectile list
+    is fixed (below), extend it to a **projectile-heavy** steady state too (today it covers the melee hot path
+    only, because the `List<Projectile>` growth is a known per-tick allocator — see the follow-up below).
+  - Re-check the wall-clock ceiling at 200 units with the grid; raise the budget only if the real number
+    genuinely moves, keeping it ~10× above the measured time so it never flakes.
+- **Throughput & scaling benchmarks (tracked, NOT a hard gate):** add a **BenchmarkDotNet** harness
+  measuring ms/battle and ticks/s at **N = 50 / 100 / 200 / 500**, and **O(n²) reference vs grid**. Record a
+  baseline and alert on a **>20% regression**; do **not** block the main build on absolute ms (a slow CI
+  runner would false-fail). BenchmarkDotNet handles warmup/tiering/statistics correctly — important given the
+  tier-up sensitivity this project documents (Gate 6 / the JIT-shape guard).
+- **Grid-vs-naive does double duty:** pair the correctness equivalence test above with a **throughput
+  comparison across N** (prove the grid wins past the crossover, tune the cell size ≈ max attack/leash range)
+  and a **scaling-shape assertion** — cost grows **roughly linearly** with unit count once the grid is in
+  (e.g. time(400) / time(100) < a small constant). The shape assertion catches a *reintroduced* O(n²) even
+  when absolute timings drift machine-to-machine, which a single-N wall-clock gate cannot.
+- **Follow-up to land in this slice — unbounded projectile list.** `BattleSim.Resolve`'s in-flight
+  `List<Projectile>` is appended to on every shot and resolved shots are only flagged `Active = false`, never
+  removed — so it grows **unbounded** over a long projectile-heavy battle (occasional reallocs + steady memory
+  growth: both a per-tick allocation and the one violator of the zero-alloc property for ranged battles). Fix
+  it (pool/compact — e.g. a write-cursor that drops resolved entries) **while keeping resolution order
+  byte-identical** so the goldens do not move; prove it with the determinism gates + goldens, then extend the
+  alloc gate to cover ranged.
 - **Scale fuzz:** no-crash / no-`NaN` / always-terminates at 200 units, including **lopsided** and
   **structure-only** compositions.
 - The 5 gates green **at 200 units**.
 
-**Done when:** grid ≡ naive; perf assertion passes; scale fuzz green; gates green at scale; CLI resolves a JSON
-setup to a JSON result.
+**Done when:** grid ≡ naive; perf assertion passes; the efficiency gates stay green at 200 units (zero-alloc
+extended to ranged once the projectile list is fixed); the BenchmarkDotNet baseline + scaling-shape assertion
+are recorded; scale fuzz green; gates green at scale; CLI resolves a JSON setup to a JSON result.
 
 ## Slice 6 — Mid-battle spawning (only if decided in scope; see spec §14)
 
