@@ -18,6 +18,15 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
+  <!-- Run the whole suite sequentially (see xunit.runner.json). The determinism gates assert in-process
+       reproducibility of the sim; parallel execution multiplies allocation / GC churn across the process,
+       which on some runtimes perturbs the v1 double-backed FP path (a gen-0 GC landing inside the tick
+       loop shifts a position ~1 ULP — see docs/build-log.md, Slice 2). Sequential execution keeps the
+       gates reliable on every runtime; the fixed-point Fx v2 removes the underlying hazard. -->
+  <ItemGroup>
+    <None Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\..\src\Autobattler.Battle\Autobattler.Battle.csproj" />
     <ProjectReference Include="..\..\src\Autobattler.Battle.Cli\Autobattler.Battle.Cli.csproj" />

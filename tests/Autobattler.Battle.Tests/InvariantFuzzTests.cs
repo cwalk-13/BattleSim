@@ -4,10 +4,10 @@ using Autobattler.Battle;
 namespace Autobattler.Battle.Tests;
 
 /// <summary>
-/// Invariant fuzz (spec §3 / §12): over many random small rosters — including lopsided / single-team
-/// compositions — resolving must never crash, never let a <c>NaN</c>/<c>Inf</c> enter state, and always
-/// terminate within the hard cap. Inputs are generated with <see cref="Pcg32"/> (never
-/// <see cref="System.Random"/>) so the fuzz corpus itself is reproducible.
+/// Invariant fuzz (spec §3 / §12): over many random small rosters — mixing melee and ranged/AoE units,
+/// including lopsided / single-team compositions — resolving must never crash, never let a <c>NaN</c>/
+/// <c>Inf</c> enter state, and always terminate within the hard cap. Inputs are generated with
+/// <see cref="Pcg32"/> (never <see cref="System.Random"/>) so the fuzz corpus itself is reproducible.
 /// </summary>
 public class InvariantFuzzTests
 {
@@ -28,11 +28,14 @@ public class InvariantFuzzTests
                 long hp  = 1 + Below(ref rng, 200);
                 long atk = Below(ref rng, 51);             // 0..50 (0 = harmless)
                 int cd   = 1 + Below(ref rng, 20);
+                bool ranged = Below(ref rng, 2) == 1;      // mix melee + ranged/AoE units
                 var stats = new UnitStats(
                     hp, atk, cd,
-                    Range: new Fx(0.5 + Unit(ref rng) * 4.5),
+                    Range: new Fx(ranged ? 5.0 + Unit(ref rng) * 20.0 : 0.5 + Unit(ref rng) * 4.5),
                     Speed: new Fx(0.1 + Unit(ref rng) * 1.4),
-                    Attack: AttackKind.Melee, ProjectileSpeed: new Fx(0), SplashRadius: new Fx(0));
+                    Attack: ranged ? AttackKind.Projectile : AttackKind.Melee,
+                    ProjectileSpeed: new Fx(ranged ? 1.0 + Unit(ref rng) * 49.0 : 0.0),  // >0 avoids /0
+                    SplashRadius: new Fx(ranged ? Unit(ref rng) * 4.0 : 0.0));           // 0 = point hit
                 var pos = new Vec2(new Fx(Unit(ref rng) * arena), new Fx(Unit(ref rng) * arena));
                 units.Add(new UnitSpec(i, team, pos, "fuzz", 1, stats));
             }

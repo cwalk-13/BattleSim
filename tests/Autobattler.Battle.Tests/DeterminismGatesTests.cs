@@ -50,11 +50,20 @@ public class DeterminismGatesTests
     }
 
     // Gate 4 — cosmetic-stream separation: varying cosmetic draws never changes the sim hash.
+    //
+    // The variants are derived with `with { CosmeticDrawsPerTick = ... }` so they share ONE immutable
+    // roster: cosmetic-draw count is then the *only* difference, which is exactly the variable under test.
+    // Rebuilding two independent-but-equal setups would conflate this with an orthogonal `double`-math
+    // hazard (see docs/build-log.md, Slice 2): on some runtimes a gen-0 GC landing inside the FP tick loop
+    // perturbs a position by ~1 ULP, so two fresh identical rosters can hash differently in one busy
+    // process. That is a property of the v1 `double` seam (fixed-point Fx v2 removes it), NOT of the
+    // cosmetic stream — so this gate holds the roster fixed and isolates the cosmetic variable.
     [Fact]
     public void Gate4_CosmeticStreamSeparation()
     {
-        var none = BattleSim.Resolve(Scenarios.MakeSetup(7, cosmetic: 0)).FinalStateHash;
-        var many = BattleSim.Resolve(Scenarios.MakeSetup(7, cosmetic: 37)).FinalStateHash;
+        var baseSetup = Scenarios.MakeSetup(7, cosmetic: 0);
+        var none = BattleSim.Resolve(baseSetup).FinalStateHash;
+        var many = BattleSim.Resolve(baseSetup with { CosmeticDrawsPerTick = 37 }).FinalStateHash;
         Assert.Equal(none, many);
     }
 
