@@ -52,7 +52,7 @@ public class ProjectileTests
 
         // Run past arrival: defender dies exactly on tick 3 ⇒ 4 ticks elapsed, shooter credited the kill.
         var after = BattleSim.Resolve(Scenario(6));
-        Assert.Equal(BattleOutcome.TeamAWin, after.Outcome);
+        Assert.Equal(BattleOutcome.Cleared, after.Outcome);   // the lone attacker (team B) killed ⇒ wave cleared
         Assert.Equal(4, after.TicksElapsed);
         Assert.False(Fate(after, 1).Survived);
         Assert.Equal(0L, Fate(after, 1).RemainingHp);

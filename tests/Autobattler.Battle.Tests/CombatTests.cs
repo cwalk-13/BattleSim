@@ -4,10 +4,14 @@ using Autobattler.Battle;
 namespace Autobattler.Battle.Tests;
 
 /// <summary>
-/// Slice 1 behavioral tests: hand-authored melee scenarios with KNOWN inputs and EXACT asserted outputs
-/// (winner, exact remaining HP, exact TicksElapsed, exact kills, exact PlayerLifeDamage). Units are placed
-/// already within range with margin, so the placeholder movement jitter / separation cannot perturb the
-/// combat math — only cooldowns and flat damage drive these outcomes.
+/// Melee-mechanics behavioral tests: hand-authored scenarios with KNOWN inputs and EXACT asserted outputs
+/// (disposition, exact remaining HP, exact TicksElapsed, exact kills). These use NO Capital, so they exercise
+/// the symmetric-ish fallback: attackers (team B) with no objective pursue the nearest enemy exactly as
+/// defenders do, and the wave is "resolved" when no team-B unit is left alive. The asymmetric breach /
+/// life-damage behaviour (which needs a Capital) lives in <see cref="WaveDefenseTests"/>.
+/// <para>Units are placed already within range with margin, so separation cannot perturb the combat math —
+/// only cooldowns and flat damage drive these outcomes. A key no-Capital invariant asserted here: a
+/// surviving attacker costs NO life (only a breach does), so these all resolve to <c>Cleared</c>.</para>
 /// </summary>
 public class CombatTests
 {
@@ -45,17 +49,17 @@ public class CombatTests
             U(0, 0, 10, 10, Melee(hp: 100, atk: 30, cd: 5)),
             U(1, 1, 11, 10, Melee(hp: 100, atk: 20, cd: 5))));
 
-        Assert.Equal(BattleOutcome.TeamAWin, r.Outcome);
+        Assert.Equal(BattleOutcome.Cleared, r.Outcome);   // the attacker (B) was killed, never breached ⇒ Cleared
         Assert.Equal(16, r.TicksElapsed);              // decided in tick index 15 ⇒ 16 ticks ran
-        Assert.Equal(0, r.PlayerLifeDamage);           // team A (the player) won
+        Assert.Equal(0, r.PlayerLifeDamage);           // no breach ⇒ no life lost
 
         var a = Fate(r, 0);
-        Assert.True(a.Survived);
+        Assert.Equal(UnitDisposition.Survived, a.Disposition);
         Assert.Equal(20L, a.RemainingHp);
         Assert.Equal(1, a.Kills);
 
         var b = Fate(r, 1);
-        Assert.False(b.Survived);
+        Assert.Equal(UnitDisposition.Killed, b.Disposition);
         Assert.Equal(0L, b.RemainingHp);
         Assert.Equal(0, b.Kills);
     }
@@ -70,14 +74,14 @@ public class CombatTests
             U(0, 0, 10, 10, Melee(hp: 30, atk: 30, cd: 5)),
             U(1, 1, 11, 10, Melee(hp: 30, atk: 30, cd: 5))));
 
-        Assert.Equal(BattleOutcome.Draw, r.Outcome);
+        Assert.Equal(BattleOutcome.Cleared, r.Outcome);   // attacker B died (not breached) ⇒ Cleared
         Assert.Equal(1, r.TicksElapsed);
         Assert.Equal(0, r.PlayerLifeDamage);
 
         var a = Fate(r, 0);
         var b = Fate(r, 1);
-        Assert.False(a.Survived);
-        Assert.False(b.Survived);
+        Assert.Equal(UnitDisposition.Killed, a.Disposition);
+        Assert.Equal(UnitDisposition.Killed, b.Disposition);
         Assert.Equal(0L, a.RemainingHp);
         Assert.Equal(0L, b.RemainingHp);
         Assert.Equal(1, a.Kills);                      // each credited with the other's death
@@ -102,74 +106,48 @@ public class CombatTests
         Assert.Equal(expectedDefenderHp, Fate(r, 1).RemainingHp);
     }
 
-    // --- outcome rules -----------------------------------------------------------------------------
+    // --- no-Capital outcome semantics (the model change: only a breach costs a life) ----------------
 
     [Fact]
-    public void Outcome_PlayerUnitsWiped_IsLoss_WithLifeDamage()
+    public void NoCapital_DefenderKilled_AttackerSurvives_IsCleared_NoLifeLost()
     {
-        // A is fragile (10 hp), B hits for 30 ⇒ A dies tick 0 while B survives. A's blow still lands (5).
+        // Defender A (team 0, fragile) dies tick 0 to attacker B (team 1); A's blow still lands (5).
+        // With NO Capital, B has nothing to breach — so a SURVIVING attacker costs ZERO lives (the heart of
+        // the wave-defense correction: lives are lost only by reaching the Capital, never by mere survival).
+        // The battle runs to the cap because the wave (B) is never cleared.
         var r = BattleSim.Resolve(Setup(10,
             U(0, 0, 10, 10, Melee(hp: 10, atk: 5, cd: 5)),
             U(1, 1, 11, 10, Melee(hp: 100, atk: 30, cd: 5))));
 
-        Assert.Equal(BattleOutcome.TeamBWin, r.Outcome);
-        Assert.Equal(1, r.TicksElapsed);
-        Assert.Equal(1, r.PlayerLifeDamage);           // min(20, ceil(1 surviving enemy / 2)) = 1
+        Assert.Equal(BattleOutcome.Cleared, r.Outcome);
+        Assert.Equal(0, r.PlayerLifeDamage);           // no Capital ⇒ no breach ⇒ no life lost
+        Assert.Equal(10, r.TicksElapsed);              // B survives the whole time ⇒ ran to the cap
 
-        Assert.False(Fate(r, 0).Survived);
+        var a = Fate(r, 0);
+        Assert.Equal(UnitDisposition.Killed, a.Disposition);
+        Assert.Equal(0L, a.RemainingHp);
+
         var b = Fate(r, 1);
-        Assert.True(b.Survived);
+        Assert.Equal(UnitDisposition.Survived, b.Disposition);
         Assert.Equal(95L, b.RemainingHp);
         Assert.Equal(1, b.Kills);
     }
 
     [Fact]
-    public void Outcome_Timeout_BothAlive_EqualFraction_IsDraw()
+    public void NoCapital_HarmlessStalemate_IsCleared_BothSurvive()
     {
-        // Neither deals damage ⇒ both end at full HP ⇒ equal surviving-HP fraction ⇒ Draw.
+        // Neither deals damage ⇒ both live to the cap. No Draw in the wave-defense model: with no breach it
+        // is simply Cleared, and both units end at full HP as Survivors.
         var r = BattleSim.Resolve(Setup(5,
             U(0, 0, 10, 10, Melee(hp: 100, atk: 0, cd: 5)),
             U(1, 1, 11, 10, Melee(hp: 100, atk: 0, cd: 5))));
 
-        Assert.Equal(BattleOutcome.Draw, r.Outcome);
+        Assert.Equal(BattleOutcome.Cleared, r.Outcome);
         Assert.Equal(5, r.TicksElapsed);
         Assert.Equal(0, r.PlayerLifeDamage);
+        Assert.Equal(UnitDisposition.Survived, Fate(r, 0).Disposition);
+        Assert.Equal(UnitDisposition.Survived, Fate(r, 1).Disposition);
         Assert.Equal(100L, Fate(r, 0).RemainingHp);
         Assert.Equal(100L, Fate(r, 1).RemainingHp);
-    }
-
-    [Fact]
-    public void Outcome_Timeout_DecidedByHpFraction_PlayerLoses()
-    {
-        // Only B deals damage; nobody dies ⇒ timeout, B has the greater surviving-HP fraction ⇒ TeamBWin.
-        var r = BattleSim.Resolve(Setup(11,
-            U(0, 0, 10, 10, Melee(hp: 1000, atk: 0, cd: 5, range: 3)),
-            U(1, 1, 11, 10, Melee(hp: 1000, atk: 10, cd: 5, range: 3))));
-
-        Assert.Equal(BattleOutcome.TeamBWin, r.Outcome);
-        Assert.Equal(11, r.TicksElapsed);
-        Assert.Equal(1, r.PlayerLifeDamage);
-        Assert.Equal(970L, Fate(r, 0).RemainingHp);    // A took 3×10
-        Assert.Equal(1000L, Fate(r, 1).RemainingHp);
-    }
-
-    [Fact]
-    public void LifeDamage_ScalesWithSurvivingEnemyCount()
-    {
-        // 1 fragile player unit vs 6 enemies (each 1 atk) ⇒ player dies tick 0, 6 enemies survive.
-        // PlayerLifeDamage = min(20, ceil(6/2)) = 3.
-        var r = BattleSim.Resolve(Setup(10,
-            U(0, 0, 10.0, 10.0, Melee(hp: 1, atk: 0, cd: 5)),
-            U(1, 1, 10.5, 10.0, Melee(hp: 100, atk: 1, cd: 5)),
-            U(2, 1, 11.0, 10.0, Melee(hp: 100, atk: 1, cd: 5)),
-            U(3, 1, 9.5, 10.0, Melee(hp: 100, atk: 1, cd: 5)),
-            U(4, 1, 9.0, 10.0, Melee(hp: 100, atk: 1, cd: 5)),
-            U(5, 1, 10.0, 10.5, Melee(hp: 100, atk: 1, cd: 5)),
-            U(6, 1, 10.0, 9.5, Melee(hp: 100, atk: 1, cd: 5))));
-
-        Assert.Equal(BattleOutcome.TeamBWin, r.Outcome);
-        Assert.Equal(1, r.TicksElapsed);
-        Assert.Equal(3, r.PlayerLifeDamage);
-        Assert.False(Fate(r, 0).Survived);
     }
 }

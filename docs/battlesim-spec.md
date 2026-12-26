@@ -1,7 +1,7 @@
-# BattleSim — specification (v1.3)
+# BattleSim — specification (v1.4)
 
-Status: **build-ready spec**, written to the locked decisions. No real combat built yet; the near-empty
-harness from the determinism spike is its proven skeleton.
+Status: **build-ready spec**, written to the locked decisions. Slices 0–4 built; the combat model is now
+**asymmetric wave-defense** (v1.4 reconciled §11 and the §B.1 fidelity flag — see §11).
 
 **Target: replicate 9 Kings** — a large-crowd 2-D autobattler where rosters deployed from a card/building
 meta fight automatically (200+ units in late play), with static structures (towers / castle) on the field.
@@ -24,7 +24,9 @@ scope here. A fresh repo can build BattleSim v1 from this doc plus that one copi
 3. **Movement is a pluggable strategy** chosen in `BattleParams`. v1 builds/proves **Free2D** (advance-to-range
    + capped separation). A 1-D / sidescroll and a lane model are **designed-for drop-ins** (1-D = constrained
    2-D, same core) but **not built** now — and no 2-D-only assumption may block them.
-4. **Structures** (towers / castle) are first-class in `BattleSetup`, not only mobile units.
+4. **Structures** (towers / Capital) are first-class in `BattleSetup`, not only mobile units. The defender's
+   **Capital** (its `IsCastle` structure) is an **indestructible** breach objective, not a destructible
+   castle — see §11.
 5. **Determinism:** sim math is **fixed-point `Fx`** (v2 landed — `long` raw at scale 2^16); **in-process,
    same-machine** reproducible; a cross-machine reproducibility gate is deferred. Two PRNG streams;
    `battleSeed` derived from the run seed.
@@ -149,8 +151,12 @@ until an end condition. **Ordered operations within one tick:**
 4. **Projectile resolve** — advance in-flight projectiles; on arrival tick, apply `pendingDamage` (point or AoE)
    per the projectile rules in §8.
 5. **Death resolution** — apply all `pendingDamage` to the tick-start HP snapshot; mark `hp ≤ 0` dead; dead
-   units leave targeting and free their space next tick.
-6. **End check** — win / lose / draw (§11); at `SuddenDeathTick`, begin the ramp.
+   units leave targeting and free their space next tick. (An indestructible structure — the Capital, or any
+   `Indestructible` structure — takes no damage and is never marked dead.)
+6. **Breach** — each living **attacker** (the wave, team B) within the defender's Capital `Radius` is removed
+   (disposition `Breached`) and costs one life (`PlayerLifeDamage += 1`) — §11. Runs *after* death, so an
+   attacker killed this tick does not also breach.
+7. **End check** — the wave is cleared / the battle times out (§11); at `SuddenDeathTick`, begin the ramp.
 
 ## 5. Data model
 
@@ -159,8 +165,10 @@ Units as **flat parallel arrays (SoA)**, not objects — the performance pattern
 per-unit stats resolved from the archetype (`maxHp, atk, range, speed, attackKind, cooldownTicks,
 projectileSpeed, splashRadius`). **HP and damage are `long`** (roguelike multipliers explode past `int`).
 
-Static **structures** are a second SoA (`pos, hp, radius, team, isCastle, alive`, optional weapon stats) — they
-occupy space, can be targeted, and (if armed) attack. `Fx` / `Vec2` are the only numeric types the sim touches
+Static **structures** are a second SoA (`pos, hp, radius, team, isCastle, indestructible, alive`, optional
+weapon stats) — they occupy space, can be targeted (unless invulnerable), and (if armed) attack. An
+**invulnerable** structure (`isCastle` — the defender's Capital — or the explicit `Indestructible` flag) takes
+no damage and is never a valid target. `Fx` / `Vec2` are the only numeric types the sim touches
 (§3 seam) — now **fixed-point** (`Fx` = a `long` raw at scale `2^16`, integer ops + integer `sqrt`; doubles
 only at the authoring boundary).
 
@@ -199,7 +207,16 @@ interface IMovementStrategy {
 ## 7. Targeting
 
 - **Nearest enemy, sticky.** Keep the current target until it dies or leaves a leash radius; only then pick the
-  nearest living enemy (units and attackable structures).
+  nearest living enemy (units and **attackable** structures). **Invulnerable** structures (the defender's
+  Capital, or any `Indestructible` structure) are **never valid targets** — they are skipped in the
+  nearest-enemy scan, so no unit ever wastes attacks on one.
+- **Attack target vs movement objective (asymmetric, §11).** The *attack* target is nearest-enemy-sticky for
+  everyone. The *movement* objective differs by role: a **defender** (team A) advances to range of its attack
+  target (nearest-enemy pursuit); an **attacker** (team B, the wave) steers toward the defender's **Capital**
+  as its movement objective (`stopAt = 0`, so it presses into the Capital footprint and breaches at the
+  `Radius`), while still attacking any enemy that comes into range along the way. With **no Capital present**,
+  attackers fall back to the defender's nearest-enemy pursuit (so Capital-free setups — fuzz, gates — stay
+  byte-identical to the symmetric-era movement).
 - **Re-evaluation cadence:** every `RetargetEveryTicks` (default 5), not every tick — avoids flip-flop churn
   and saves CPU. A target that dies / leaves leash is re-picked immediately, not on cadence.
 - **Deterministic tiebreak by ascending `SlotIndex`** (never by RNG, never by iteration order of a hash set).
@@ -225,7 +242,8 @@ interface IMovementStrategy {
 - **AoE / splash:** on arrival, a radius query via the spatial grid (§9) applies damage to all enemies within
   `splashRadius`, iterated by `SlotIndex`.
 - **Death:** resolved in the tick's death phase (§3 simultaneity). Dead units leave targeting and free their
-  space next tick. A destroyed **castle** ends the battle (§11).
+  space next tick. The defender's **Capital** is indestructible — it is never destroyed; the battle ends on
+  wave-clear / breach / timeout, not on structure destruction (§11).
 
 ## 9. Scale & performance
 
@@ -261,14 +279,16 @@ public sealed record UnitStats(                       // resolved from archetype
 public sealed record UnitSpec(
     int SlotIndex, int Team, Vec2 Pos, string Archetype, int Level, UnitStats Stats);
 
-public sealed record StructureSpec(                   // towers/castle: static, occupy space, have HP
+public sealed record StructureSpec(                   // towers/Capital: static, occupy space, have HP
     int SlotIndex, int Team, Vec2 Pos, Fx Radius, long MaxHp, bool IsCastle,
-    UnitStats? Weapon);                               // null = inert wall; producer/summoner behavior deferred (§14)
+    UnitStats? Weapon,                                // null = inert wall; producer/summoner behavior deferred (§14)
+    bool Indestructible = false);                     // IsCastle (the Capital) is always invulnerable; this flag forces it for any structure (§5/§11)
 
 public sealed record BattleParams(
     int TickHz, int MaxTicks, int SuddenDeathTick,
     Fx ArenaW, Fx ArenaH, int UnitCeiling,
-    MovementModel Movement, TargetingRule Targeting, int RetargetEveryTicks);
+    MovementModel Movement, TargetingRule Targeting, int RetargetEveryTicks,
+    int DamageVariancePct = 0);                       // 0 = off ⇒ flat damage, zero sim draws (§8, Slice 4)
 
 public sealed record BattleSetup(                     // Seed is ALREADY the derived battleSeed
     ulong Seed, string RulesetHash,                   // RulesetHash scopes leaderboards (stats + sim version)
@@ -277,14 +297,17 @@ public sealed record BattleSetup(                     // Seed is ALREADY the der
     BattleParams Params);
 
 // ---- output contract ----
-public enum BattleOutcome { TeamAWin, TeamBWin, Draw }
-public sealed record UnitFate(int SlotIndex, bool Survived, long RemainingHp, int Kills);
+public enum BattleOutcome { Cleared, Breached }       // §11 wave-defense: no symmetric win, no draw
+public enum UnitDisposition { Survived, Killed, Breached }
+public sealed record UnitFate(int SlotIndex, UnitDisposition Disposition, long RemainingHp, int Kills) {
+    public bool Survived => Disposition == UnitDisposition.Survived;   // convenience: alive at end
+}
 public sealed record StructureFate(int SlotIndex, bool Survived, long RemainingHp);
 public sealed record BattleResult(
     BattleOutcome Outcome, int TicksElapsed,
     ImmutableArray<UnitFate> UnitFates,
     ImmutableArray<StructureFate> StructureFates,
-    int PlayerLifeDamage,                             // the scalar that re-enters the meta (chooseNumber)
+    int PlayerLifeDamage,                             // = breachCount: attackers that reached the Capital (§11); re-enters the meta (chooseNumber)
     string FinalStateHash);
 
 // ---- the sim ----
@@ -301,35 +324,46 @@ public sealed record BattleReplay(BattleResult Result, ImmutableArray<TickFrame>
 from the *cosmetic* PRNG stream for the view's juice. They are **eyes-only**, derived output; they never feed
 back into the sim and are absent from `Resolve` and the hash.
 
-## 11. Outcome rules — approved defaults (tunable placeholders; do NOT block the combat build)
+## 11. Outcome rules — asymmetric wave-defense (reconciled v1.4; `docs/9-kings-reference.md` §B.1)
 
-These are balance knobs that can only be tuned well once combat actually runs — and the meta side has the
-engine's `BalanceLab` / fuzz to simulate many full runs and dial them. So: **build to these defaults as
-placeholder constants, expose them for tuning, and do not treat them as a blocker.**
+**Resolved.** The symmetric enemy-castle win/loss/draw model of v1.1–v1.3 is retired. The §B.1 fidelity flag
+is settled in favour of the reproduction target: 9 Kings is **asymmetric wave-defense** — the player defends
+a Capital against an attacking wave and loses a life each time an attacker reaches it. There is **no enemy
+castle to destroy and no draw.**
 
-Win / lose / draw (approved):
+**Roles (by team).**
 
-- **Win for a team** = all enemy **units** dead **and** the enemy **castle** destroyed (or all enemy units dead
-  if that side has no castle).
-- **Loss** = your castle destroyed, or all your units dead (with no castle).
-- **Timeout:** at `SuddenDeathTick` the ramp begins; if `MaxTicks` is reached with both sides alive, decide by
-  greater surviving HP fraction, else `Draw`.
+- **Team A (0) = the defender / player.** Owns the **Capital** (its `IsCastle` structure) and may field
+  defender units and armed towers. Its goal is to clear the wave.
+- **Team B (1) = the attacking wave.** Its goal is to reach the Capital. Attackers advance toward the Capital
+  (§7) and breach on arrival.
 
-> **Fidelity flag — reconcile before locking the combat model (`docs/9-kings-reference.md` §B.1).** 9 Kings is
-> asymmetric **wave-defense**: you survive a year by clearing the attacking wave and lose a life when any enemy
-> reaches your Capital — there is **no enemy castle to destroy.** The symmetric enemy-castle win/loss model above
-> is therefore a flagged conflict against the reproduction target, not a locked decision; likely resolved via a
-> pluggable win-condition seam (and it reframes the Slice-5 sudden-death ramp — ramp attackers, not a nonexistent
-> enemy castle). Don't silently keep either model — see §B.1.
+**The Capital.** The defender's `IsCastle` structure. It is **indestructible** (takes no damage, never a
+target — §5/§7) and a pure **breach objective**: an attacker that enters its `Radius` is removed on that tick
+(the **breach** phase, §4 step 6) and costs one life.
 
-**Outcome → meta life-damage** (the scalar re-entry; approved default):
-on a **loss**, `PlayerLifeDamage = min(LifeCap, ceil(survivingEnemyCount / Divisor))`; on a **win**, `0`.
+**Outcome (`BattleOutcome`, two values).**
 
-- **Use surviving-enemy *count*, not HP-weighted power**, for v1 — it's legible to the player ("6 enemies broke
-  through → you take N") and easy to reason about. HP-weighting is an option only if you later want tanky
-  leftovers to hurt more.
-- `LifeCap` and `Divisor` are placeholder constants, tuned later via simulated runs. They set run length and
-  difficulty; nothing about them gates building combat.
+- **`Breached`** — at least one attacker reached the Capital during the battle.
+- **`Cleared`** — no attacker ever breached. This covers *both* "every attacker was killed" and "time ran out
+  with attackers still on the field but none breached" (there is no draw; a timeout with no breach is a clear).
+
+**End conditions (§4 step 7).** The battle ends the tick **no living attacker (team B) units remain** (the
+wave is cleared), or at the `MaxTicks` hard cap (§9). *Defender* losses never end the battle — only the wave's
+state does. (With **no Capital**, attackers can never breach, so such a setup can only ever be `Cleared` — see
+§7 fallback; this keeps Capital-free fuzz/gate setups meaningful and byte-stable.)
+
+**Outcome → meta life-damage** (the scalar re-entry): `PlayerLifeDamage = breachCount` — the exact number of
+attackers that reached the Capital. `Cleared` ⇒ `0`. This is legible ("3 enemies broke through → you lose 3
+lives") and needs no `LifeCap` / `Divisor` tuning constants (both retired). A life *pool / cap* is the meta's
+concern, applied on re-entry, not BattleSim's.
+
+**Unit disposition (`UnitFate.Disposition`).** `Survived` (alive at end), `Killed` (died in a death phase), or
+`Breached` (an attacker removed at the Capital). `UnitFate.Survived` remains as a convenience (`== Survived`).
+
+**Sudden-death ramp (§9) — reframed, built in Slice 5.** When it lands, the ramp escalates damage on **all
+living mobile units, both sides** (never the Capital or towers), to force the wave to a decision — it does
+**not** ramp a (nonexistent) enemy castle.
 
 ## 12. Testing — permanent regression gates
 

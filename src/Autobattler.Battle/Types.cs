@@ -38,14 +38,24 @@ public sealed record UnitSpec(
     int SlotIndex, int Team, Vec2 Pos, string Archetype, int Level, UnitStats Stats);
 
 /// <summary>
-/// A static field structure — a tower or a castle (spec §5/§10). It occupies space (a disc of
+/// A static field structure — a tower or the Capital (spec §5/§10). It occupies space (a disc of
 /// <see cref="Radius"/> that units clamp out of, §6), can be targeted and damaged like a unit, and — if
-/// <see cref="Weapon"/> is non-null — attacks (an armed tower). A destroyed <see cref="IsCastle"/> castle
-/// ends the battle (§11). <c>SlotIndex</c> is the deterministic identity/iteration key, in a space separate
-/// from units'. <c>Weapon == null</c> ⇒ an inert wall/obstacle. (A producer's <c>SpawnSpec</c> is Slice 6.)
+/// <see cref="Weapon"/> is non-null — attacks (an armed tower). <c>SlotIndex</c> is the deterministic
+/// identity/iteration key, in a space separate from units'. <c>Weapon == null</c> ⇒ an inert wall/obstacle.
+/// (A producer's <c>SpawnSpec</c> is Slice 6.)
+/// <para>
+/// <b>Wave-defense model (combat-model reconciliation; spec §11, reference §B.1):</b> the DEFENDER's
+/// <see cref="IsCastle"/> structure is the <b>Capital</b> — the attacking wave's objective. It is a pure
+/// objective: <b>indestructible</b> (its <c>MaxHp</c> is ignored, it never takes damage and is never a
+/// target), and an enemy unit that reaches its <see cref="Radius"/> <b>breaches</b> it (removed on arrival,
+/// one life lost — §11). <see cref="Indestructible"/> marks any OTHER structure (e.g. a 9 Kings tower) the
+/// same way: never targeted, never damaged, always standing; set it <c>false</c> for a destructible wall.
+/// <see cref="IsCastle"/> implies indestructible regardless of the flag.
+/// </para>
 /// </summary>
 public sealed record StructureSpec(
-    int SlotIndex, int Team, Vec2 Pos, Fx Radius, long MaxHp, bool IsCastle, UnitStats? Weapon);
+    int SlotIndex, int Team, Vec2 Pos, Fx Radius, long MaxHp, bool IsCastle, UnitStats? Weapon,
+    bool Indestructible = false);
 
 /// <summary>
 /// Battle-wide knobs. <c>SuddenDeathTick</c>/<c>UnitCeiling</c> are carried for Slice 5; <c>Movement</c>
@@ -75,18 +85,38 @@ public sealed record BattleSetup(
     BattleParams Params,
     int CosmeticDrawsPerTick = 0);
 
-public enum BattleOutcome { TeamAWin, TeamBWin, Draw }
+/// <summary>
+/// Single-battle outcome in the asymmetric wave-defense model (spec §11, reference §B.1): the attacking
+/// wave (team B) is either <see cref="Cleared"/> — not one attacker reached the Capital — or it
+/// <see cref="Breached"/> — at least one did. There is no symmetric win and no draw; the real payload is
+/// <see cref="BattleResult.PlayerLifeDamage"/> (the breach count), and <c>Cleared ⟺ PlayerLifeDamage == 0</c>
+/// — the enum is kept for readability/telemetry. (The lives POOL and run loss/win live in the meta, not here.)
+/// </summary>
+public enum BattleOutcome { Cleared, Breached }
 
-/// <summary>Per-unit result. <c>RemainingHp</c> is clamped at 0 for the dead; <c>Kills</c> counts enemies this unit landed the lethal tick's first blow on (spec-silent; see BattleSim).</summary>
-public sealed record UnitFate(int SlotIndex, bool Survived, long RemainingHp, int Kills);
+/// <summary>How a unit left the battle: <see cref="Survived"/> (alive at the end), <see cref="Killed"/>
+/// (reduced to ≤0 HP by combat — the defense working), or <see cref="Breached"/> (an attacker that reached
+/// the Capital and was removed — a life lost). Lets telemetry/meta tell a defensive kill from a breach.</summary>
+public enum UnitDisposition { Survived, Killed, Breached }
 
-/// <summary>Per-structure result (spec §10). <c>RemainingHp</c> is clamped at 0 for a destroyed structure.
-/// Structures are not credited kills (the output carries no structure-kill count), per the §10 contract.</summary>
+/// <summary>Per-unit result. <c>Disposition</c> is how the unit left the battle; <c>RemainingHp</c> is clamped
+/// at 0 for the killed (a breached attacker reports the HP it broke through with); <c>Kills</c> counts enemies
+/// this unit landed the lethal tick's first blow on (spec-silent; see BattleSim). <c>Survived</c> is a
+/// convenience = <c>Disposition == Survived</c>.</summary>
+public sealed record UnitFate(int SlotIndex, UnitDisposition Disposition, long RemainingHp, int Kills)
+{
+    public bool Survived => Disposition == UnitDisposition.Survived;
+}
+
+/// <summary>Per-structure result (spec §10). <c>RemainingHp</c> is clamped at 0 for a destroyed structure;
+/// an indestructible structure / the Capital always survives at its <c>MaxHp</c>. Structures are not
+/// credited kills (the output carries no structure-kill count), per the §10 contract.</summary>
 public sealed record StructureFate(int SlotIndex, bool Survived, long RemainingHp);
 
 /// <summary>
 /// Output contract (spec §10). <c>StructureFates</c> (Slice 3) carries one entry per structure in ascending
-/// <c>SlotIndex</c>. <c>PlayerLifeDamage</c> is the scalar re-entry (§11): team A is "the player".
+/// <c>SlotIndex</c>. <c>PlayerLifeDamage</c> is the scalar re-entry (§11): the number of enemy units that
+/// breached the defender's (team A, "the player") Capital — one life lost per arrival.
 /// </summary>
 public sealed record BattleResult(
     BattleOutcome Outcome, int TicksElapsed,
