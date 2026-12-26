@@ -20,5 +20,19 @@ public readonly struct Vec2
         return l.V <= 1e-9 ? this : this + d * (dist / l);
     }
 
+    /// <summary>
+    /// Free2D advance (spec §6): move toward <paramref name="t"/> by at most <paramref name="speed"/>, but
+    /// stop at <paramref name="range"/> — never overshoot. Already within range ⇒ hold position. Guarded so
+    /// a zero (or sub-epsilon) separation never divides.
+    /// </summary>
+    public Vec2 AdvanceToRange(Vec2 t, Fx speed, Fx range)
+    {
+        var d = t - this;
+        var l = Fx.Sqrt(d.LenSq);
+        if (l.V <= 1e-9 || !(l > range)) return this;      // at/within range (or coincident) → hold
+        var md = Fx.Min(speed, l - range);                 // close the gap, capped by speed; l > range ⇒ l > 0
+        return this + d * (md / l);
+    }
+
     public Vec2 Clamp(Fx w, Fx h) => new(X.Clamp(Fx.FromInt(0), w), Y.Clamp(Fx.FromInt(0), h));
 }
