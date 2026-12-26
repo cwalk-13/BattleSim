@@ -18,36 +18,49 @@ public static class Scenarios
 {
     public static BattleSetup MakeSetup(ulong seed, int units = 40, int ticks = 120, int cosmetic = 0)
     {
-        const double arena = 50.0;
+        const int arena = 50;
         var place = Pcg32.Seed(seed, 7);
 
         // A single melee archetype: close to range, hit on a 10-tick cooldown. Enemies are interleaved by
-        // team (i % 2) and placed uniformly, so the crowd actually fights.
+        // team (i % 2) and placed uniformly, so the crowd actually fights. Every Fx is built with EXACT
+        // integer math (FromInt / FromFraction) — no double conversion anywhere in the build — so the setup
+        // is byte-identical on every independent build, under any GC pressure (determinism Gate 6).
         var melee = new UnitStats(
             MaxHp: 100, Atk: 12, CooldownTicks: 10,
-            Range: new Fx(1.5), Speed: new Fx(0.5),
-            Attack: AttackKind.Melee, ProjectileSpeed: new Fx(0), SplashRadius: new Fx(0));
+            Range: Fx.FromFraction(3, 2), Speed: Fx.FromFraction(1, 2),   // 1.5, 0.5
+            Attack: AttackKind.Melee, ProjectileSpeed: Fx.Zero, SplashRadius: Fx.Zero);
 
         var builder = ImmutableArray.CreateBuilder<UnitSpec>(units);
         for (int i = 0; i < units; i++)
         {
-            double x, y;
+            Fx x, y;
             (place, x) = NextCoord(place, arena);
             (place, y) = NextCoord(place, arena);
-            builder.Add(new UnitSpec(i, i % 2, new Vec2(new Fx(x), new Fx(y)), "melee", 1, melee));
+            // NOTE: every record-constructor argument is hoisted into a local, NOT passed as an inline
+            // expression. On .NET 10.0.15 (ARM64) the JIT's optimized codegen for this UnitSpec(...) call
+            // intermittently clobbers the register holding an inline `i % 2`, storing Team = -1 after the
+            // method tiers up (~100% of builds post-warmup). That corrupted the *builder's* output, so two
+            // "identical" setups were not identical — which is what Gate 6 was actually catching (NOT Fx:
+            // fixed-point is exact — see docs/build-log.md Fx v2 for the bisection). Hoisting to locals
+            // sidesteps the bad codegen; do not re-inline these arguments.
+            int team = i % 2;
+            var pos = new Vec2(x, y);
+            builder.Add(new UnitSpec(i, team, pos, "melee", 1, melee));
         }
 
         var p = new BattleParams(
             TickHz: 20, MaxTicks: ticks, SuddenDeathTick: 600,
-            ArenaW: new Fx(arena), ArenaH: new Fx(arena), UnitCeiling: 200,
+            ArenaW: Fx.FromInt(arena), ArenaH: Fx.FromInt(arena), UnitCeiling: 200,
             Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5);
 
         return new BattleSetup(seed, "ruleset-v0", builder.MoveToImmutable(), p, cosmetic);
     }
 
-    private static (RngState, double) NextCoord(RngState s, double scale)
+    // (v / 2^32) · scale as an exact fixed-point Fx — pure integer math (no double), so placement is
+    // byte-reproducible on every independent build. v ∈ [0, 2^32) ⇒ coordinate ∈ [0, scale).
+    private static (RngState, Fx) NextCoord(RngState s, int scale)
     {
         var (ns, v) = Pcg32.Next(s);
-        return (ns, v / 4294967296.0 * scale);        // v / 2^32 ∈ [0,1) → [0,scale)
+        return (ns, Fx.FromFraction((long)v * scale, 1L << 32));
     }
 }

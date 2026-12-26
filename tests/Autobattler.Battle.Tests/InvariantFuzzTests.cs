@@ -31,18 +31,18 @@ public class InvariantFuzzTests
                 bool ranged = Below(ref rng, 2) == 1;      // mix melee + ranged/AoE units
                 var stats = new UnitStats(
                     hp, atk, cd,
-                    Range: new Fx(ranged ? 5.0 + Unit(ref rng) * 20.0 : 0.5 + Unit(ref rng) * 4.5),
-                    Speed: new Fx(0.1 + Unit(ref rng) * 1.4),
+                    Range: Fx.FromDouble(ranged ? 5.0 + Unit(ref rng) * 20.0 : 0.5 + Unit(ref rng) * 4.5),
+                    Speed: Fx.FromDouble(0.1 + Unit(ref rng) * 1.4),
                     Attack: ranged ? AttackKind.Projectile : AttackKind.Melee,
-                    ProjectileSpeed: new Fx(ranged ? 1.0 + Unit(ref rng) * 49.0 : 0.0),  // >0 avoids /0
-                    SplashRadius: new Fx(ranged ? Unit(ref rng) * 4.0 : 0.0));           // 0 = point hit
-                var pos = new Vec2(new Fx(Unit(ref rng) * arena), new Fx(Unit(ref rng) * arena));
+                    ProjectileSpeed: Fx.FromDouble(ranged ? 1.0 + Unit(ref rng) * 49.0 : 0.0),  // >0 avoids /0
+                    SplashRadius: Fx.FromDouble(ranged ? Unit(ref rng) * 4.0 : 0.0));           // 0 = point hit
+                var pos = new Vec2(Fx.FromDouble(Unit(ref rng) * arena), Fx.FromDouble(Unit(ref rng) * arena));
                 units.Add(new UnitSpec(i, team, pos, "fuzz", 1, stats));
             }
 
             var p = new BattleParams(
                 TickHz: 20, MaxTicks: maxTicks, SuddenDeathTick: 600,
-                ArenaW: new Fx(arena), ArenaH: new Fx(arena), UnitCeiling: 200,
+                ArenaW: Fx.FromDouble(arena), ArenaH: Fx.FromDouble(arena), UnitCeiling: 200,
                 Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5);
 
             var setup = new BattleSetup((ulong)(777 + s), "fuzz", units.MoveToImmutable(), p);

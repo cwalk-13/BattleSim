@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Standalone bug repro. Deliberately NOT referenced by BattleSim.slnx, so `dotnet build`/`dotnet test`
+       on the solution never touch it. Build/run it on its own:  dotnet run -c Release  (from this folder). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Optimize>true</Optimize>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>dotnet10-jit-ctor-arg-corruption</AssemblyName>
+    <RootNamespace>JitCtorArgRepro</RootNamespace>
+  </PropertyGroup>
+
+</Project>

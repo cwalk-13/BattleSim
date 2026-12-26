@@ -49,21 +49,16 @@ public class DeterminismGatesTests
         Assert.True(hashes.Count >= 450, $"expected highly-distinct hashes, got {hashes.Count}/500");
     }
 
-    // Gate 4 — cosmetic-stream separation: varying cosmetic draws never changes the sim hash.
-    //
-    // The variants are derived with `with { CosmeticDrawsPerTick = ... }` so they share ONE immutable
-    // roster: cosmetic-draw count is then the *only* difference, which is exactly the variable under test.
-    // Rebuilding two independent-but-equal setups would conflate this with an orthogonal `double`-math
-    // hazard (see docs/build-log.md, Slice 2): on some runtimes a gen-0 GC landing inside the FP tick loop
-    // perturbs a position by ~1 ULP, so two fresh identical rosters can hash differently in one busy
-    // process. That is a property of the v1 `double` seam (fixed-point Fx v2 removes it), NOT of the
-    // cosmetic stream — so this gate holds the roster fixed and isolates the cosmetic variable.
+    // Gate 4 — cosmetic-stream separation: varying cosmetic draws never changes the sim hash. Two
+    // independently-built setups differing only in CosmeticDrawsPerTick must hash identically. (In Slice 2
+    // this flaked and was WRONGLY blamed on GC/FP double drift; the true, single cause was the MakeSetup
+    // builder corrupting `Team` via a miscompiled inline `i % 2` ctor argument — see docs/build-log.md
+    // "Fx v2". With that hoisted and Fx now integer, the direct two-build form is stable — see Gate 6.)
     [Fact]
     public void Gate4_CosmeticStreamSeparation()
     {
-        var baseSetup = Scenarios.MakeSetup(7, cosmetic: 0);
-        var none = BattleSim.Resolve(baseSetup).FinalStateHash;
-        var many = BattleSim.Resolve(baseSetup with { CosmeticDrawsPerTick = 37 }).FinalStateHash;
+        var none = BattleSim.Resolve(Scenarios.MakeSetup(7, cosmetic: 0)).FinalStateHash;
+        var many = BattleSim.Resolve(Scenarios.MakeSetup(7, cosmetic: 37)).FinalStateHash;
         Assert.Equal(none, many);
     }
 
@@ -75,6 +70,38 @@ public class DeterminismGatesTests
         var h1 = BattleSim.Resolve(Scenarios.MakeSetup(1)).FinalStateHash;
         var h2 = BattleSim.Resolve(Scenarios.MakeSetup(2)).FinalStateHash;
         Assert.NotEqual(h1, h2);
+    }
+
+    // Gate 6 — independent-build reproducibility, SINGLE-THREADED past warm-up. THE gate guarding the real
+    // Slice-2 bug (NOT GC/FP — that was a misdiagnosis; see docs/build-log.md "Fx v2"): a .NET 10 ARM64
+    // optimized-codegen defect that clobbered an inline `i % 2` ctor argument in Scenarios.MakeSetup, storing
+    // Team = -1 after the builder method tiers up (onset ~iteration 120) and making two value-identical
+    // setups hash differently. It builds N value-identical setups INDEPENDENTLY (fresh allocations each),
+    // resolves each, and asserts a single hash.
+    //
+    // ⚠ MUST STAY SINGLE-THREADED, with N well past ~120. A single thread running enough iterations is the
+    // ONLY configuration that reaches the miscompiled tier-1 codegen; wrapping this in Parallel.For MASKS the
+    // defect (observed 0/200000 under Parallel.For vs ~100% single-threaded — the parallel lambda compiles
+    // down a different path). So do NOT "modernize" this into a Parallel.For, and do NOT drop N below a few
+    // hundred: either change turns this into a false-safety test that no longer guards what it exists to
+    // guard. The gen-0 churn + forced collections are kept (harmless, and they cover the original GC-pressure
+    // dimension). With the MakeSetup ctor-arg hoist in place this is rock-solid; REMOVE that hoist and this
+    // goes red at ~iteration 120.
+    [Fact]
+    public void Gate6_IndependentBuilds_OneHash_SingleThreadedPastWarmup()
+    {
+        const int n = 1000;                                      // well past the ~120 tier-up onset
+        var hashes = new HashSet<string>();
+        for (int i = 0; i < n; i++)
+        {
+            var setup = Scenarios.MakeSetup(7);                  // independently built, value-identical each time
+            var garbage = new long[8192]; GC.KeepAlive(garbage); // churn gen-0 around the resolve
+            hashes.Add(BattleSim.Resolve(setup).FinalStateHash);
+            if ((i & 15) == 0) GC.Collect();                     // interleave collections with resolves
+        }
+        Assert.True(hashes.Count == 1,
+            $"expected ONE hash over {n} independent single-threaded builds, got {hashes.Count} " +
+            "(a count > 1 means the .NET 10 builder codegen defect resurfaced — see docs/build-log.md \"Fx v2\")");
     }
 
     // --- fresh-process helper: run the Cli as a child process and read back the printed hash ---

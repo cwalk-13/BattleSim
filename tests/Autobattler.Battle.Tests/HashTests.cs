@@ -11,7 +11,7 @@ public class HashTests
 {
     private static (Vec2[] pos, long[] hp, int[] cd, int[] tgt, bool[] alive, RngState sim, int tick) Baseline()
     {
-        var pos   = new[] { new Vec2(new Fx(1), new Fx(2)), new Vec2(new Fx(3), new Fx(4)) };
+        var pos   = new[] { new Vec2(Fx.FromDouble(1), Fx.FromDouble(2)), new Vec2(Fx.FromDouble(3), Fx.FromDouble(4)) };
         var hp    = new long[] { 100, 80 };
         var cd    = new[] { 3, 0 };
         var tgt   = new[] { 1, 0 };
@@ -31,7 +31,7 @@ public class HashTests
     {
         var s = Baseline();
         var baseline = H(s);
-        s.pos[0] = new Vec2(new Fx(1.0000001), new Fx(2));
+        s.pos[0] = new Vec2(Fx.FromDouble(1.01), Fx.FromDouble(2));   // a representable delta (> fixed-point resolution)
         Assert.NotEqual(baseline, H(s));
     }
 

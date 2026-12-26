@@ -17,7 +17,7 @@ public readonly struct Vec2
     {
         var d = t - this;
         var l = Fx.Sqrt(d.LenSq);
-        return l.V <= 1e-9 ? this : this + d * (dist / l);
+        return l.Raw <= 0 ? this : this + d * (dist / l);   // fixed point: l.Raw == 0 ⇔ coincident points
     }
 
     /// <summary>
@@ -29,7 +29,7 @@ public readonly struct Vec2
     {
         var d = t - this;
         var l = Fx.Sqrt(d.LenSq);
-        if (l.V <= 1e-9 || !(l > range)) return this;      // at/within range (or coincident) → hold
+        if (l.Raw <= 0 || !(l > range)) return this;       // at/within range (or coincident) → hold
         var md = Fx.Min(speed, l - range);                 // close the gap, capped by speed; l > range ⇒ l > 0
         return this + d * (md / l);
     }

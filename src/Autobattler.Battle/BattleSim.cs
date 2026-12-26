@@ -25,6 +25,21 @@ public static class BattleSim
     private const int LifeCap = 20;
     private const int LifeDivisor = 2;
 
+    // Authored fixed-point constants, converted ONCE here (never via FromDouble inside the tick loop).
+    // JitterMag is the placeholder movement jitter magnitude (±JitterMag on X; removed in Slice 4).
+    private static readonly Fx JitterMag     = Fx.FromDouble(0.001);
+    private static readonly Fx SeparationCap = Fx.FromDouble(0.05);
+
+    // ⚠ JIT-SHAPE GUARD — do NOT inline arithmetic into constructor/method arguments in hot loops.
+    // A .NET 10 ARM64 optimized-codegen defect clobbers an inline arithmetic argument (observed: `i % 2`
+    // stored as -1, all-bits-set) once the enclosing method tiers up to tier-1. It first surfaced in
+    // Scenarios.MakeSetup — corrupting a UnitSpec record's Team field — and silently broke determinism
+    // (two "value-identical" setups hashed differently). The SAME construction shape lives in Resolve's hot
+    // loops below, so every inline arithmetic / ternary constructor argument here is HOISTED into a named
+    // local as defensive insurance: the current build does not miscompile these, but the shape is a latent
+    // silent-corruption risk and the cost of hoisting is nil. Minimal repro + full bisection:
+    // repro/dotnet10-jit-ctor-arg-corruption/ and docs/build-log.md ("Fx v2" entry).
+    // FUTURE META / SEAM CODE: keep arithmetic out of ctor/method args in tiered hot loops — hoist first.
     public static BattleResult Resolve(BattleSetup setup) => ResolveWithState(setup).Result;
 
     /// <summary>Resolve and also hand back the final SoA state — used by the no-NaN invariant fuzz and hash tests.</summary>
@@ -67,7 +82,6 @@ public static class BattleSim
         // ordered List (never a map) keyed by insertion order (tick, ascending shooter SlotIndex) keeps
         // resolution deterministic. Not hashed (spec §3 hashes units/structures, not in-flight shots).
         var projectiles = new List<Projectile>();
-        double dt = 1.0 / p.TickHz;
 
         int elapsed = p.MaxTicks;
         for (int tick = 0; tick < p.MaxTicks; tick++)
@@ -95,7 +109,9 @@ public static class BattleSim
                 // when combat damage variance / crit takes over and movement becomes jitter-free.
                 uint j;
                 (sim, j) = Pcg32.NextBelow(sim, 3);
-                step += new Vec2(Fx.FromInt((int)j % 3 - 1) * new Fx(0.001), Fx.FromInt(0));
+                int jitterDir  = (int)j % 3 - 1;                 // -1 | 0 | +1 (hoisted — JIT-SHAPE GUARD)
+                Fx  jitterX    = Fx.FromInt(jitterDir) * JitterMag;
+                step += new Vec2(jitterX, Fx.Zero);
 
                 step += Separation(i, pos, team, alive);
                 next[i] = step.Clamp(p.ArenaW, p.ArenaH);
@@ -122,10 +138,13 @@ public static class BattleSim
                 }
                 else // AttackKind.Projectile — arrival tick = ceil(distance / projectileSpeed / dt), §8.
                 {
-                    double dist = Fx.Sqrt((pos[t] - pos[i]).LenSq).V;
-                    int fly = (int)Math.Ceiling(dist / stats[i].ProjectileSpeed.V / dt);
-                    if (fly < 0) fly = 0;
-                    projectiles.Add(new Projectile(i, t, stats[i].Atk, tick + fly));
+                    // dt = 1/TickHz ⇒ ticks-to-arrive = ceil((distance / projectileSpeed) · TickHz), all fixed point.
+                    var ps = stats[i].ProjectileSpeed;
+                    int fly = ps.Raw <= 0
+                        ? 0                                   // degenerate 0-speed projectile ⇒ land now (never in valid input; avoids /0)
+                        : CeilToInt(Fx.Sqrt((pos[t] - pos[i]).LenSq) / ps * Fx.FromInt(p.TickHz));
+                    int arrivalTick = tick + fly;                        // hoisted — JIT-SHAPE GUARD (ctor arg)
+                    projectiles.Add(new Projectile(i, t, stats[i].Atk, arrivalTick));
                 }
                 cooldown[i] = stats[i].CooldownTicks;                 // reset on fire (spec §8)
             }
@@ -143,7 +162,7 @@ public static class BattleSim
 
                 int st = team[pr.Shooter];
                 Fx splash = stats[pr.Shooter].SplashRadius;
-                if (!(splash.V > 0.0))
+                if (!(splash > Fx.Zero))
                 {
                     pending[pr.Target] += pr.Damage;                 // point damage
                     if (pr.Damage > 0 && killer[pr.Target] < 0) killer[pr.Target] = pr.Shooter;
@@ -192,7 +211,10 @@ public static class BattleSim
 
         var fates = ImmutableArray.CreateBuilder<UnitFate>(n);
         for (int i = 0; i < n; i++)
-            fates.Add(new UnitFate(extSlot[i], alive[i], alive[i] ? hp[i] : Math.Max(0, hp[i]), kills[i]));
+        {
+            long remainingHp = alive[i] ? hp[i] : Math.Max(0, hp[i]);    // hoisted — JIT-SHAPE GUARD (ctor arg)
+            fates.Add(new UnitFate(extSlot[i], alive[i], remainingHp, kills[i]));
+        }
 
         var state  = new SimState(pos, hp, cooldown, targetSlot, alive, sim, elapsed);
         var result = new BattleResult(outcome, elapsed, fates.MoveToImmutable(), life,
@@ -216,44 +238,53 @@ public static class BattleSim
         if (aAlive == 0 && bAlive > 0) return BattleOutcome.TeamBWin;
         if (aAlive == 0 && bAlive == 0) return BattleOutcome.Draw;
 
-        // Timeout with both sides alive: decide by greater surviving HP fraction (guard 0 denominators).
-        double aFrac = aMax > 0 ? (double)aHp / aMax : 0.0;
-        double bFrac = bMax > 0 ? (double)bHp / bMax : 0.0;
-        if (aFrac > bFrac) return BattleOutcome.TeamAWin;
-        if (bFrac > aFrac) return BattleOutcome.TeamBWin;
+        // Timeout with both sides alive: decide by greater surviving HP fraction. Compare aHp/aMax vs
+        // bHp/bMax by cross-multiplication in Int128 — no float, fully deterministic. Both aMax and bMax are
+        // > 0 here (a side with a living unit has MaxHp > 0), so the cross-multiply is exact. HP sums are
+        // long; Int128 keeps the products from overflowing even for roguelike-scale HP.
+        Int128 aCross = (Int128)aHp * bMax;
+        Int128 bCross = (Int128)bHp * aMax;
+        if (aCross > bCross) return BattleOutcome.TeamAWin;
+        if (bCross > aCross) return BattleOutcome.TeamBWin;
         return BattleOutcome.Draw;
     }
 
     private static int CeilDiv(int a, int b) => (a + b - 1) / b;
 
+    /// <summary>Ceil of a non-negative fixed-point value to an int (integer-only; no float).</summary>
+    private static int CeilToInt(Fx v)
+    {
+        long floor = v.Raw / Fx.Scale;                        // raw ≥ 0 ⇒ truncation == floor
+        return (int)(v.Raw % Fx.Scale == 0 ? floor : floor + 1);
+    }
+
     private static int NearestEnemy(int i, Vec2[] pos, int[] team, bool[] alive)
     {
         int best = -1;
-        double bestD = double.MaxValue;
+        long bestD = long.MaxValue;                   // compare raw squared distances (fixed point, exact)
         for (int k = 0; k < pos.Length; k++)          // ascending SlotIndex; lower index wins ties
         {
             if (!alive[k] || team[k] == team[i]) continue;
-            double d = (pos[k] - pos[i]).LenSq.V;
+            long d = (pos[k] - pos[i]).LenSq.Raw;
             if (d < bestD) { bestD = d; best = k; }
         }
         return best;
     }
 
     /// <summary>Inclusive squared-distance radius test (the one predicate behind firing-range and AoE): a point exactly at <paramref name="r"/> is IN.</summary>
-    internal static bool WithinRadius(Vec2 center, Vec2 p, Fx r) => (p - center).LenSq.V <= r.V * r.V;
+    internal static bool WithinRadius(Vec2 center, Vec2 p, Fx r) => (p - center).LenSq <= r * r;
 
     private static Vec2 Separation(int i, Vec2[] pos, int[] team, bool[] alive)
     {
-        var push   = new Vec2(new Fx(0), new Fx(0));
-        var origin = new Vec2(new Fx(0), new Fx(0));
-        var cap    = new Fx(0.05);
+        var push   = new Vec2(Fx.Zero, Fx.Zero);
+        var origin = new Vec2(Fx.Zero, Fx.Zero);
         for (int k = 0; k < pos.Length; k++)
         {
             if (k == i || !alive[k] || team[k] != team[i]) continue;   // dead units free their space
             var d = pos[i] - pos[k];
-            double lenSq = d.LenSq.V;
-            if (lenSq < 1.0 && lenSq > 1e-9)
-                push += d.StepToward(origin, cap) * new Fx(-1);
+            long lenSq = d.LenSq.Raw;                                   // 0 < lenSq < 1.0  (raw: 0 < lenSq < Scale)
+            if (lenSq < Fx.Scale && lenSq > 0)
+                push += d.StepToward(origin, SeparationCap) * Fx.FromInt(-1);
         }
         return push;
     }
