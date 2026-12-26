@@ -264,3 +264,116 @@ jitter's contribution and **will be re-pinned in Slice 4** when the jitter is re
 **Verified by.** `dotnet build -c Release` clean (0 warnings). `dotnet test -c Release` → **37 passed, 0
 failed, 0 skipped** (local, 2026-12-25). CLI fresh-process reproducibility spot-checked: seed 7 → identical
 hash twice, seed 8 differs, `--kat` unchanged.
+
+---
+
+## Slice 2 — Ranged + projectiles + AoE    (2026-12-25, green & reviewed)
+
+**Summary.** Added the `AttackKind.Projectile` branch and a §8 projectile subsystem: ranged units spawn
+homing, guaranteed-hit projectiles that resolve on a computed arrival tick (point damage or `SplashRadius`
+AoE), with orphan-fizzle and dead-shooter-still-lands semantics. Combat is otherwise unchanged, so the melee
+goldens are untouched. **Also uncovered and documented a GC-correlated `double`-FP nondeterminism on this
+runtime** (ARM64 / .NET 10) and fixed the one determinism gate whose design conflated it with the property
+under test — see **Determinism & hashes** below; it is the headline hand-off for the fixed-point Fx v2.
+
+**Files added / changed.**
+- library (`src/Autobattler.Battle/`): `BattleSim.cs` — projectile spawn in the attack phase, the new
+  **projectile-resolve phase (step 4)**, the `Projectile` record, and `InRange` → `WithinRadius` rename
+  (inclusive `<=`, now shared by firing-range and AoE).
+- cli (`src/Autobattler.Battle.Cli/`): none (the reference scenario stays melee-only).
+- tests (`tests/Autobattler.Battle.Tests/`): `ProjectileTests.cs` (new, 5 tests); `InvariantFuzzTests.cs`
+  (fuzz now mixes melee + ranged/AoE units); `DeterminismGatesTests.cs` (Gate 4 redesign); `xunit.runner.json`
+  (new — sequential execution) + its `<None Include>` in the `.csproj`.
+- other: none (spec/plan/CI unchanged).
+
+**Types & public API added / changed.** No public-API change. `BattleSim.WithinRadius(Vec2 center, Vec2 p,
+Fx r)` is `internal` (was `InRange`; directly unit-tested). New `private readonly record struct Projectile(
+int Shooter, int Target, long Damage, int ArrivalTick) { bool Active }` — internal in-flight state, **not
+hashed** and not part of `SimState`. `ProjectileSpeed` / `SplashRadius` / `AttackKind.Projectile` (shipped at
+§10 shape in Slice 1) are now consumed.
+
+**Tests added.** (42 total pass, up from 37.)
+- `ProjectileTests.RangedKill_AppliesOnComputedArrivalTick` — dist 12, projSpeed 100, dt 0.05 ⇒ fly =
+  ceil(12/100/0.05) = **3**. MaxTicks 3 → nothing landed, defender alive, `TicksElapsed 3`. MaxTicks 6 →
+  **TeamAWin, defender dies exactly tick 3 ⇒ TicksElapsed 4, RemainingHp 0, shooter credited 1 kill**.
+- `ProjectileTests.OrphanedProjectile_Fizzles_NoDamageApplied` — target meleed dead on tick 0 before the slow
+  shot (arrival 5) lands ⇒ shot applies **no damage** (bystander at 100 hp untouched), **shooter 0 kills**,
+  melee attacker credited the kill.
+- `ProjectileTests.DeadShooter_ShotStillLands` — shooter (10 hp) meleed dead tick 0; its in-flight shot still
+  **lands on tick 5 and kills the target (RemainingHp 0), credited to the dead shooter (1 kill)**.
+- `ProjectileTests.Aoe_HitsEnemiesInRadius_SparesFriendlyAndFar` — splash 5 homing onto the target: enemies at
+  dist 0/2/3 die, enemy at dist 40 **survives**, the friendly at dist 1 **survives** (team, not distance) ⇒
+  **shooter credited 3 kills**.
+- `ProjectileTests.WithinRadius_EdgeIsInclusive` — 3-4-5 point: r 5.0 ⇒ IN, r 5.001 ⇒ IN, r 4.999 ⇒ OUT,
+  dist 10 ⇒ OUT. Direct, jitter-free boundary assertion.
+- `InvariantFuzzTests` — now flips each unit melee/ranged (ProjectileSpeed ≥ 1 to avoid /0, SplashRadius
+  0..4); still asserts no-NaN/Inf, always-terminates, well-formed hash, same-object reproducible.
+
+**Determinism & hashes.** All 5 gates + the invariant fuzz green; determinism gates run **0/10** flakes after
+the fix. **No hash byte-layout change** (projectiles are not hashed, per spec §3). **No golden re-pin** — the
+melee path spawns no projectiles, so the Slice 1 goldens (`bb3a…991fc`, `de64…a17a`) are byte-for-byte
+unchanged; verified by `GoldenHashTests`.
+
+> **Finding — GC-correlated in-process FP divergence (the v1 `double` seam).** While hardening the gates I
+> found that resolving two *independently-built but value-identical* `BattleSetup`s can hash differently in
+> one long-running process — ~9–28% of fresh builds under allocation churn. Root cause (bisected): a **gen-0
+> GC landing inside the floating-point tick loop perturbs a position by ~1 ULP** on this runtime (ARM64
+> macOS, .NET 10), which then amplifies over ticks. Evidence: identical inputs (`MakeSetup` is bit-identical
+> over 50 000 builds); single-threaded; unaffected by tiering/OSR (`DOTNET_TieredCompilation=0`) or SIMD
+> (`DOTNET_EnableHWIntrinsic=0`); **but suppressing gen-0 GC (`DOTNET_GCgen0size` large) → 0 divergence**, and
+> disabling concurrent GC alone roughly halves it. **It does NOT affect**: resolving the *same* object
+> (Gate 1, Gate 3, fuzz — all compare same-object resolves) or a **fresh process doing one resolve** (Gate 2
+> / the CLI / a real verifier — stable), which is why CI and Slice 0/1 were green. This is the exact class of
+> `double` hazard spec §3 flags (it names auto-vectorized reductions / ARM-vs-x64; GC-safepoint FP is another
+> instance), and the **fixed-point `Fx` v2 eliminates it entirely — integer math cannot be perturbed by a
+> GC safepoint.** This strengthens the case for prioritizing v2 beyond cross-machine replay.
+
+**Decisions & deviations.**
+- **Gate 4 redesign (cosmetic-stream separation).** Was: compare two independently-built setups (cosmetic 0
+  vs 37) for equality — which conflated the cosmetic variable with the GC/FP hazard above and flaked. Now:
+  `baseSetup` vs `baseSetup with { CosmeticDrawsPerTick = 37 }`, sharing one immutable roster so **cosmetic
+  count is the only difference** — the textbook isolation of the variable under test, and stable by
+  construction. The gate's *purpose* (cosmetic draws never touch the hash) is unchanged and still enforced.
+- **Sequential test execution** (`xunit.runner.json`: no assembly/collection parallelism, 1 thread). The
+  determinism gates assert in-process reproducibility; parallel runs multiply allocation/GC churn, which on
+  affected runtimes surfaces the `double`/GC hazard. Sequential keeps the suite reliable everywhere. (Removed
+  in a fixed-point v2 world if desired.)
+- **Arrival tick** `tick + ceil(distance / projectileSpeed / dt)`, `dt = 1/TickHz`, via `Fx.Sqrt` + integer
+  `Math.Ceiling`; a defensive `if (fly < 0) fly = 0` guards a degenerate 0-speed projectile (external
+  malformed input; the fuzz keeps ProjectileSpeed ≥ 1). `fly = 0` ⇒ resolves same tick it was fired.
+- **Projectile resolution ordering.** In-flight shots live in an insertion-ordered `List<Projectile>` (tick,
+  then ascending shooter `SlotIndex`); the resolve phase scans it in order and marks each `Active = false` on
+  arrival. No map, no RNG — deterministic by construction.
+- **Dead-shooter semantics.** The shooter's team and `SplashRadius` are read from the **immutable `team` /
+  `stats` SoA** (never cleared on death, never gated on `alive[shooter]`), so a dead shooter's shot lands and
+  is still credited the kill. AoE centers on the **target's** position (homing), not the shooter's.
+- **Same-tick simultaneity preserved.** Projectile damage accumulates into the same `pending` buffer as
+  melee and resolves in the death phase against the tick-start HP snapshot — a melee blow and an arriving
+  shot on the same tick both land.
+
+**Gotchas.**
+- The GC/FP finding is **invisible on a single test run and on CI** (x64 Linux, cold process, one resolve per
+  gate-ish pattern). Don't "simplify" Gate 4 back to comparing two fresh builds, and don't delete
+  `xunit.runner.json` — both re-expose the flake. The real fix is fixed-point, not test plumbing.
+- `WithinRadius` is **inclusive** (`<=`): a unit exactly at `Range` fires; a unit exactly at `SplashRadius`
+  is hit. `WithinRadius_EdgeIsInclusive` pins this — keep it if you touch the predicate.
+- ProjectileTests use **static units (speed 0) with wide margins** so the placeholder jitter (±0.001/tick, X
+  only) can't flip an arrival tick or a radius decision. Keep that discipline for exact-assert scenarios
+  while the jitter is still present (until Slice 4).
+- `(int)` cast of a non-finite `fly` (0-speed ⇒ Inf/NaN) is degenerate but **safe** — it clamps to 0 via the
+  guard and never enters hashed state (projectiles aren't hashed).
+
+**For the next slice (Slice 3 — structures / towers / castle).**
+- Append structure state to the hash layout **after** the per-unit block and **before** `sim.State` — a
+  deliberate golden re-pin; justify in the PR. `BattleResult.StructureFates` / `BattleSetup.Structures` are
+  not added yet (do it here).
+- The projectile subsystem is unit-agnostic about the *target kind* only insofar as it indexes `pos/alive/
+  team/stats` by SoA slot; if structures share that SoA (or get a parallel one), decide how a projectile
+  targets / splashes a structure and keep ascending-slot iteration.
+- Movement jitter is **still here** (remove in Slice 4). The GC/FP hazard persists until fixed-point Fx v2
+  (Slice 4 touches movement but is the `IMovementStrategy` extraction + jitter removal, not the Fx internals
+  swap — confirm when v2's hash-layout change is scheduled).
+
+**Verified by.** `dotnet build -c Release` clean (0 warnings, 0 errors). `dotnet test -c Release` → **42
+passed, 0 failed, 0 skipped**, stable over 3 full-suite runs; the determinism gates specifically **0/10**
+flakes (local, 2026-12-25, ARM64 macOS / .NET 10). Melee goldens confirmed unchanged.

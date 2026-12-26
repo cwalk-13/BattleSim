@@ -63,6 +63,12 @@ public static class BattleSim
         var killer  = new int[n];
         var next    = new Vec2[n];
 
+        // In-flight projectiles (spec §8): homing / guaranteed-hit, resolved on their arrival tick. An
+        // ordered List (never a map) keyed by insertion order (tick, ascending shooter SlotIndex) keeps
+        // resolution deterministic. Not hashed (spec §3 hashes units/structures, not in-flight shots).
+        var projectiles = new List<Projectile>();
+        double dt = 1.0 / p.TickHz;
+
         int elapsed = p.MaxTicks;
         for (int tick = 0; tick < p.MaxTicks; tick++)
         {
@@ -96,8 +102,9 @@ public static class BattleSim
             }
             (pos, next) = (next, pos);
 
-            // 3 — ATTACK (melee): accumulate pendingDamage against the tick-start HP snapshot. Ranged/
-            // projectile spawning is Slice 2; melee applies now. Iterate ascending SlotIndex.
+            // 3 — ATTACK: for each living unit whose target is in range and cooldown is ready, melee applies
+            // pendingDamage against the tick-start HP snapshot now; ranged spawns a homing projectile.
+            // Iterate ascending SlotIndex.
             Array.Clear(pending);
             for (int i = 0; i < n; i++) killer[i] = -1;
             for (int i = 0; i < n; i++)
@@ -105,16 +112,54 @@ public static class BattleSim
                 if (!alive[i] || cooldown[i] > 0) continue;
                 int t = targetSlot[i];
                 if (t < 0 || !alive[t]) continue;
-                if (stats[i].Attack != AttackKind.Melee) continue;   // projectiles: Slice 2
-                if (!InRange(pos[i], pos[t], stats[i].Range)) continue;
+                if (!WithinRadius(pos[t], pos[i], stats[i].Range)) continue;
 
-                long dmg = stats[i].Atk;
-                pending[t] += dmg;
-                if (dmg > 0 && killer[t] < 0) killer[t] = i;          // lowest-slot hitter of the lethal tick
+                if (stats[i].Attack == AttackKind.Melee)
+                {
+                    long dmg = stats[i].Atk;
+                    pending[t] += dmg;
+                    if (dmg > 0 && killer[t] < 0) killer[t] = i;      // lowest-slot hitter of the lethal tick
+                }
+                else // AttackKind.Projectile — arrival tick = ceil(distance / projectileSpeed / dt), §8.
+                {
+                    double dist = Fx.Sqrt((pos[t] - pos[i]).LenSq).V;
+                    int fly = (int)Math.Ceiling(dist / stats[i].ProjectileSpeed.V / dt);
+                    if (fly < 0) fly = 0;
+                    projectiles.Add(new Projectile(i, t, stats[i].Atk, tick + fly));
+                }
                 cooldown[i] = stats[i].CooldownTicks;                 // reset on fire (spec §8)
             }
 
-            // 4 — PROJECTILE RESOLVE — none in Slice 1 (added in Slice 2).
+            // 4 — PROJECTILE RESOLVE (spec §8): on the arrival tick apply damage (point, or AoE within
+            // SplashRadius to enemies of the SHOOTER, ascending SlotIndex). Orphan (target dead) ⇒ fizzle;
+            // a dead shooter's shot still lands (shooter team/splash read from immutable stats, never alive[]).
+            for (int q = 0; q < projectiles.Count; q++)
+            {
+                var pr = projectiles[q];
+                if (!pr.Active || pr.ArrivalTick != tick) continue;
+                projectiles[q] = pr with { Active = false };
+
+                if (!alive[pr.Target]) continue;                     // orphan ⇒ fizzle (damage lost)
+
+                int st = team[pr.Shooter];
+                Fx splash = stats[pr.Shooter].SplashRadius;
+                if (!(splash.V > 0.0))
+                {
+                    pending[pr.Target] += pr.Damage;                 // point damage
+                    if (pr.Damage > 0 && killer[pr.Target] < 0) killer[pr.Target] = pr.Shooter;
+                }
+                else
+                {
+                    Vec2 center = pos[pr.Target];                    // homing lands on the target
+                    for (int e = 0; e < n; e++)                      // ascending SlotIndex
+                    {
+                        if (!alive[e] || team[e] == st) continue;    // enemies of the shooter only
+                        if (!WithinRadius(center, pos[e], splash)) continue;
+                        pending[e] += pr.Damage;
+                        if (pr.Damage > 0 && killer[e] < 0) killer[e] = pr.Shooter;
+                    }
+                }
+            }
 
             // 5 — DEATH (spec §3 simultaneity): apply all pendingDamage to the snapshot, then mark the dead.
             for (int i = 0; i < n; i++)
@@ -194,7 +239,8 @@ public static class BattleSim
         return best;
     }
 
-    private static bool InRange(Vec2 a, Vec2 b, Fx range) => (b - a).LenSq.V <= range.V * range.V;
+    /// <summary>Inclusive squared-distance radius test (the one predicate behind firing-range and AoE): a point exactly at <paramref name="r"/> is IN.</summary>
+    internal static bool WithinRadius(Vec2 center, Vec2 p, Fx r) => (p - center).LenSq.V <= r.V * r.V;
 
     private static Vec2 Separation(int i, Vec2[] pos, int[] team, bool[] alive)
     {
@@ -240,4 +286,11 @@ public static class BattleSim
     /// <summary>Final SoA snapshot (internal; for the no-NaN fuzz + hash tests). Not part of the public contract.</summary>
     internal readonly record struct SimState(
         Vec2[] Pos, long[] Hp, int[] Cooldown, int[] TargetSlot, bool[] Alive, RngState Sim, int Tick);
+
+    /// <summary>An in-flight homing projectile (spec §8). Team/splash are read from the shooter's immutable
+    /// stats at resolve time, so a dead shooter's shot still lands. Not hashed.</summary>
+    private readonly record struct Projectile(int Shooter, int Target, long Damage, int ArrivalTick)
+    {
+        public bool Active { get; init; } = true;
+    }
 }
