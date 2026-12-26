@@ -24,7 +24,7 @@ public class ProjectileTests
         Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5);
 
     private static BattleSetup Setup(int maxTicks, params UnitSpec[] units) =>
-        new(1UL, "test", ImmutableArray.Create(units), P(maxTicks));
+        new(1UL, "test", ImmutableArray.Create(units), ImmutableArray<StructureSpec>.Empty, P(maxTicks));
 
     private static UnitSpec U(int slot, int team, double x, double y, UnitStats stats) =>
         new(slot, team, new Vec2(Fx.FromDouble(x), Fx.FromDouble(y)), "test", 1, stats);

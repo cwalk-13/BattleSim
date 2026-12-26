@@ -48,12 +48,26 @@ public static class Scenarios
             builder.Add(new UnitSpec(i, team, pos, "melee", 1, melee));
         }
 
+        // One castle per team (Slice 3), so structures flow through EVERY determinism gate — the in-process
+        // 2000-run gate, the fresh-process gate (this is the CLI's setup), the fuzz/distinctness gates, and
+        // the single-threaded independent-build Gate 6. Inert (no Weapon), built with EXACT integer Fx so
+        // every independent build is byte-identical; moderate HP so a crowd can chip but rarely destroy them
+        // (the battle usually runs full-length). Placed near the arena edges, where their footprints still
+        // clamp the units that spawn there. Ctor args are hoisted into locals (JIT-SHAPE GUARD).
+        var structs = ImmutableArray.CreateBuilder<StructureSpec>(2);
+        Fx   castleR  = Fx.FromInt(2);
+        long castleHp = 5000;
+        var  castleA  = new Vec2(Fx.FromInt(2), Fx.FromInt(25));
+        var  castleB  = new Vec2(Fx.FromInt(arena - 2), Fx.FromInt(25));
+        structs.Add(new StructureSpec(0, 0, castleA, castleR, castleHp, true, null));
+        structs.Add(new StructureSpec(1, 1, castleB, castleR, castleHp, true, null));
+
         var p = new BattleParams(
             TickHz: 20, MaxTicks: ticks, SuddenDeathTick: 600,
             ArenaW: Fx.FromInt(arena), ArenaH: Fx.FromInt(arena), UnitCeiling: 200,
             Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5);
 
-        return new BattleSetup(seed, "ruleset-v0", builder.MoveToImmutable(), p, cosmetic);
+        return new BattleSetup(seed, "ruleset-v0", builder.MoveToImmutable(), structs.MoveToImmutable(), p, cosmetic);
     }
 
     // (v / 2^32) · scale as an exact fixed-point Fx — pure integer math (no double), so placement is

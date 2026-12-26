@@ -40,12 +40,41 @@ public class InvariantFuzzTests
                 units.Add(new UnitSpec(i, team, pos, "fuzz", 1, stats));
             }
 
+            // 0..3 structures (spec §5): a mix of castles / towers / inert walls, armed or not, per team —
+            // so the corpus exercises structure targeting, damage, death, the castle outcome rule, and
+            // armed-tower attacks under the determinism/termination invariants. Their own SlotIndex space.
+            int ns = Below(ref rng, 4);
+            var structs = ImmutableArray.CreateBuilder<StructureSpec>(ns);
+            for (int si = 0; si < ns; si++)
+            {
+                int  sTeam    = Below(ref rng, 2);
+                long sHp      = 1 + Below(ref rng, 500);
+                bool isCastle = Below(ref rng, 3) == 0;              // ~1/3 castles
+                bool armed    = Below(ref rng, 2) == 1;
+                var  sRadius  = Fx.FromDouble(0.5 + Unit(ref rng) * 3.0);
+                var  sPos     = new Vec2(Fx.FromDouble(Unit(ref rng) * arena), Fx.FromDouble(Unit(ref rng) * arena));
+                UnitStats? weapon = null;
+                if (armed)
+                {
+                    long watk = 1 + Below(ref rng, 30);
+                    int  wcd  = 1 + Below(ref rng, 20);
+                    bool wProj = Below(ref rng, 2) == 1;
+                    weapon = new UnitStats(
+                        MaxHp: 1, Atk: watk, CooldownTicks: wcd,
+                        Range: Fx.FromDouble(3.0 + Unit(ref rng) * 20.0), Speed: Fx.Zero,
+                        Attack: wProj ? AttackKind.Projectile : AttackKind.Melee,
+                        ProjectileSpeed: Fx.FromDouble(1.0 + Unit(ref rng) * 49.0),   // >0 avoids /0
+                        SplashRadius: Fx.FromDouble(Unit(ref rng) * 4.0));
+                }
+                structs.Add(new StructureSpec(si, sTeam, sPos, sRadius, sHp, isCastle, weapon));
+            }
+
             var p = new BattleParams(
                 TickHz: 20, MaxTicks: maxTicks, SuddenDeathTick: 600,
                 ArenaW: Fx.FromDouble(arena), ArenaH: Fx.FromDouble(arena), UnitCeiling: 200,
                 Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5);
 
-            var setup = new BattleSetup((ulong)(777 + s), "fuzz", units.MoveToImmutable(), p);
+            var setup = new BattleSetup((ulong)(777 + s), "fuzz", units.MoveToImmutable(), structs.MoveToImmutable(), p);
 
             var (result, state) = BattleSim.ResolveWithState(setup);
 
