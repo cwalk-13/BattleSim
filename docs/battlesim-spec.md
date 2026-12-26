@@ -1,4 +1,4 @@
-# BattleSim — specification (v1.1)
+# BattleSim — specification (v1.2)
 
 Status: **build-ready spec**, written to the locked decisions. No real combat built yet; the near-empty
 harness from the determinism spike is its proven skeleton.
@@ -25,8 +25,9 @@ scope here. A fresh repo can build BattleSim v1 from this doc plus that one copi
    + capped separation). A 1-D / sidescroll and a lane model are **designed-for drop-ins** (1-D = constrained
    2-D, same core) but **not built** now — and no 2-D-only assumption may block them.
 4. **Structures** (towers / castle) are first-class in `BattleSetup`, not only mobile units.
-5. **Determinism:** floats now behind the `Fx` swap seam; **in-process, same-machine** reproducible;
-   cross-machine fixed-point deferred. Two PRNG streams; `battleSeed` derived from the run seed.
+5. **Determinism:** sim math is **fixed-point `Fx`** (v2 landed — `long` raw at scale 2^16); **in-process,
+   same-machine** reproducible; a cross-machine reproducibility gate is deferred. Two PRNG streams;
+   `battleSeed` derived from the run seed.
 6. **Re-entry:** mechanism A (one continuous engine game), scalar `chooseNumber` receiver.
 7. **HP resets each battle; shop pool finite / curated; game in a separate repo** consuming the frozen engine
    as a submodule; `Pcg32` copied. **Engine stays frozen.**
@@ -81,10 +82,12 @@ The guarantee: **same `BattleSetup` ⇒ byte-identical `FinalStateHash`, in-proc
 build, across any number of runs.** This is the proven property (spike: 2000 runs → 1 hash) and it is all v1
 needs — each client re-simulates its own battles.
 
-**What is NOT guaranteed in v1:** bit-identical results across *different* machines, even on the same build.
-With `double` math, auto-vectorized reductions (e.g. the separation nudge summing neighbour contributions) and
-ARM-vs-x64 differences can diverge. So **shared replays** ("watch another player's run" fetched from someone
-else) are not reliable until the fixed-point swap lands. Do not rely on cross-machine identity in v1.
+**What is NOT guaranteed (yet):** bit-identical results across *different* machines. The fixed-point `Fx` v2
+(now landed — see below) removes the `double`-specific cross-machine hazards (auto-vectorized reductions,
+ARM-vs-x64 FMA contraction), so integer math makes cross-machine identity *plausible* — but it is **not yet
+verified or gated** (no cross-machine reproducibility test exists). So **shared replays** ("watch another
+player's run" fetched from someone else) are still not a v1 promise; treat cross-machine identity as unproven
+until a gate covers it (§14).
 
 - **PRNG — pinned type.** `Pcg32` = PCG XSH-RR 64/32, **copied verbatim** from the engine's
   `src/TabletopEngine.Core/Rng.cs` (pure `(RngState) → (RngState, uint)`; `RngState` is 16 bytes). No
@@ -104,20 +107,32 @@ else) are not reliable until the fixed-point swap lands. Do not rely on cross-ma
   explicit little-endian (`BinaryPrimitives.Write*LittleEndian`), never `BitConverter` (which is machine-endian).
   This removes endianness as a hidden variable now, while the hash layout is first being pinned — changing it
   later would re-pin every golden hash.
-- **Float v1 + the swap seam.** All sim arithmetic goes through `Fx` / `Vec2`; all hashing through the one
-  `Hash`. v1 backs `Fx` with `double`. A cross-machine v2 reimplements **only** `Fx`'s internals (a `long` raw
-  at a fixed scale, integer ops, integer `sqrt`) and the hash byte layout; `Resolve` / movement / targeting /
-  combat are untouched.
-- **Float hashing hygiene (double backing).** Before hashing a `double`'s bits: canonicalize **signed zero**
-  (`-0.0` → `+0.0`; they share a value but differ in bits), and **assert no `NaN` / `Inf`** ever enters state
-  (the `StepToward` divide-by-zero is already guarded; make "no NaN in state" an invariant the fuzz checks).
-  These are latent hash-instability bugs that cost nothing to close now.
+- **Fixed-point `Fx` (v2 — landed).** All sim arithmetic goes through `Fx` / `Vec2`; all hashing through the
+  one `Hash`. `Fx` is now backed by a `long` raw at scale `2^16` with integer ops and an integer `sqrt`
+  (bit-by-bit `isqrt` over `Int128`); `double` appears only at the authoring boundary (`Fx.FromDouble`),
+  never inside `Resolve`. The swap reimplemented **only** `Fx`'s internals and the hashed byte *values*
+  (`Fx.Bits` is now the raw `long`); `Resolve` / movement / targeting / combat are the same logic, so the
+  position-dependent goldens were re-pinned once (representation change, not behavior change — see
+  `docs/build-log.md` "Fx v2"). This closes the whole class of FP nondeterminism (GC-safepoint drift, FMA
+  contraction, ARM-vs-x64 codegen) as a *possible* in-process failure mode.
+- **Hashing hygiene (fixed-point).** Fixed point has no signed zero and no `NaN` / `Inf`, so `Fx.Bits` hashes
+  the raw `long` directly — the v1 signed-zero canonicalization (`DoubleToInt64Bits`) is gone. The
+  divide-by-zero guards in `StepToward` / `AdvanceToRange` remain (now a raw-epsilon check, `l.Raw <= 0`), and
+  the fuzz still asserts positions stay finite — a cheap invariant to keep even though integer state cannot go
+  `NaN`.
 - **Iteration order.** Every per-entity loop iterates by ascending `SlotIndex`. Spatial-grid queries sort
   candidates by `SlotIndex` before use. No `Dictionary` / `HashSet` in simulated state or any gameplay decision.
 - **Same-tick simultaneity (mutual kills).** Damage within a tick accumulates into a per-target `pendingDamage`
   against an **HP snapshot taken at tick start**; deaths resolve in the death phase *after* all attacks /
   projectiles for the tick. So two units that each land a lethal blow in the same tick **both die** —
   order-independent and deterministic.
+- **Toolchain hazard (authoring rule).** A .NET 10 ARM64 optimizing-JIT defect miscompiles an inline
+  arithmetic expression passed *directly* as a constructor/method argument in a hot (tiered) loop — it
+  silently stored `Team = -1` for an inline `i % 2`, breaking determinism until bisected. **Rule:** in hot
+  loops, hoist arithmetic into a named local before passing it to a constructor or method. Enforced by the
+  single-threaded `Gate6` regression; minimal repro + full bisection in
+  `repro/dotnet10-jit-ctor-arg-corruption/` and `docs/build-log.md` ("Fx v2"). Future meta / seam code must
+  follow the same rule.
 
 ## 4. Simulation loop
 
@@ -146,7 +161,8 @@ projectileSpeed, splashRadius`). **HP and damage are `long`** (roguelike multipl
 
 Static **structures** are a second SoA (`pos, hp, radius, team, isCastle, alive`, optional weapon stats) — they
 occupy space, can be targeted, and (if armed) attack. `Fx` / `Vec2` are the only numeric types the sim touches
-(§3 seam).
+(§3 seam) — now **fixed-point** (`Fx` = a `long` raw at scale `2^16`, integer ops + integer `sqrt`; doubles
+only at the authoring boundary).
 
 **Spawn headroom.** The unit SoA is **pre-allocated to `UnitCeiling`** so that mid-battle spawning (§8, if in
 scope) is a non-breaking append, not a reallocation — and spawned units get the next free `SlotIndex` in a
@@ -342,8 +358,10 @@ proved we never touch engine source, so the split is clean.
   `SlotIndex`, deterministically) and producer behavior on `StructureSpec`. **Decide for v1:** include a minimal
   spawn mechanism, or ship v1 with a fixed combatant set and add spawning next. This is the one open design call
   that touches the sim's own model rather than the seam.
-- **Cross-machine fixed-point** — the `Fx` / hash swap; deferred until (and if) server-side or cross-client
-  verification is needed. v1 is client-side, in-process / same-machine reproducible only.
+- **Cross-machine verification** — the fixed-point `Fx` / hash swap **has landed** (integer `long`-raw math,
+  so results no longer depend on `double` codegen); what remains deferred is a *cross-machine reproducibility
+  gate* proving two different machines agree, needed only if/when server-side or cross-client verification is
+  wanted. v1 is still validated as client-side, in-process / same-machine only.
 - **1-D / lane movement models** — the `IMovementStrategy` interface is designed for them now; implementations
   are deferred. No 2-D-only assumption may block them.
 - **In-battle player input** — out of scope for v1 by decision (pure autobattler). If "abilities you trigger
@@ -370,3 +388,9 @@ proved we never touch engine source, so the split is clean.
 explicit little-endian serialization, signed-zero / NaN hash hygiene, defined projectile-orphan-on-death rules,
 spawn-ready data model + a spawning scope decision, synergy-agnostic boundary stated, surviving-enemy-count
 life-damage default, and a fresh-process reproducibility gate.*
+
+*v1.2 adds: fixed-point `Fx` landed (long raw at scale 2^16, integer `sqrt`, doubles only at the authoring
+boundary), hashing hygiene restated for fixed-point (no signed-zero/NaN), a toolchain/JIT authoring rule +
+the single-threaded Gate 6, and retargets the cross-machine item from "swap the math" to "add a cross-machine
+gate". **NOTE:** the Slice-2 build-log's GC/FP in-process-divergence finding is **RETRACTED** — the true,
+single cause was a JIT-miscompiled builder argument, not `double`/GC drift (see build-log "Fx v2").*

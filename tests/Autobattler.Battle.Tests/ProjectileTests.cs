@@ -13,21 +13,21 @@ namespace Autobattler.Battle.Tests;
 public class ProjectileTests
 {
     private static UnitStats Melee(long hp, long atk, int cd, double range = 2.0) =>
-        new(hp, atk, cd, new Fx(range), new Fx(0), AttackKind.Melee, new Fx(0), new Fx(0));
+        new(hp, atk, cd, Fx.FromDouble(range), Fx.FromDouble(0), AttackKind.Melee, Fx.FromDouble(0), Fx.FromDouble(0));
 
     private static UnitStats Ranged(long hp, long atk, int cd, double projSpeed, double splash = 0.0, double range = 200.0) =>
-        new(hp, atk, cd, new Fx(range), new Fx(0), AttackKind.Projectile, new Fx(projSpeed), new Fx(splash));
+        new(hp, atk, cd, Fx.FromDouble(range), Fx.FromDouble(0), AttackKind.Projectile, Fx.FromDouble(projSpeed), Fx.FromDouble(splash));
 
     private static BattleParams P(int maxTicks) => new(
         TickHz: 20, MaxTicks: maxTicks, SuddenDeathTick: 600,
-        ArenaW: new Fx(1000), ArenaH: new Fx(1000), UnitCeiling: 200,
+        ArenaW: Fx.FromDouble(1000), ArenaH: Fx.FromDouble(1000), UnitCeiling: 200,
         Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5);
 
     private static BattleSetup Setup(int maxTicks, params UnitSpec[] units) =>
         new(1UL, "test", ImmutableArray.Create(units), P(maxTicks));
 
     private static UnitSpec U(int slot, int team, double x, double y, UnitStats stats) =>
-        new(slot, team, new Vec2(new Fx(x), new Fx(y)), "test", 1, stats);
+        new(slot, team, new Vec2(Fx.FromDouble(x), Fx.FromDouble(y)), "test", 1, stats);
 
     private static UnitFate Fate(BattleResult r, int slot)
     {
@@ -134,11 +134,11 @@ public class ProjectileTests
     [Fact]
     public void WithinRadius_EdgeIsInclusive()
     {
-        var c = new Vec2(new Fx(0), new Fx(0));
-        var p = new Vec2(new Fx(3), new Fx(4));             // distance exactly 5 (3-4-5)
-        Assert.True(BattleSim.WithinRadius(c, p, new Fx(5.0)));     // on boundary ⇒ IN
-        Assert.True(BattleSim.WithinRadius(c, p, new Fx(5.001)));   // just inside ⇒ IN
-        Assert.False(BattleSim.WithinRadius(c, p, new Fx(4.999)));  // just outside ⇒ OUT
-        Assert.False(BattleSim.WithinRadius(c, new Vec2(new Fx(6), new Fx(8)), new Fx(5.0))); // distance 10 ⇒ OUT
+        var c = new Vec2(Fx.FromDouble(0), Fx.FromDouble(0));
+        var p = new Vec2(Fx.FromDouble(3), Fx.FromDouble(4));             // distance exactly 5 (3-4-5)
+        Assert.True(BattleSim.WithinRadius(c, p, Fx.FromDouble(5.0)));     // on boundary ⇒ IN
+        Assert.True(BattleSim.WithinRadius(c, p, Fx.FromDouble(5.001)));   // just inside ⇒ IN
+        Assert.False(BattleSim.WithinRadius(c, p, Fx.FromDouble(4.999)));  // just outside ⇒ OUT
+        Assert.False(BattleSim.WithinRadius(c, new Vec2(Fx.FromDouble(6), Fx.FromDouble(8)), Fx.FromDouble(5.0))); // distance 10 ⇒ OUT
     }
 }

@@ -14,18 +14,18 @@ public class CombatTests
     // --- scenario builders -------------------------------------------------------------------------
 
     private static UnitStats Melee(long hp, long atk, int cd, double range = 2.0, double speed = 0.5) =>
-        new(hp, atk, cd, new Fx(range), new Fx(speed), AttackKind.Melee, new Fx(0), new Fx(0));
+        new(hp, atk, cd, Fx.FromDouble(range), Fx.FromDouble(speed), AttackKind.Melee, Fx.FromDouble(0), Fx.FromDouble(0));
 
     private static BattleParams P(int maxTicks) => new(
         TickHz: 20, MaxTicks: maxTicks, SuddenDeathTick: 600,
-        ArenaW: new Fx(100), ArenaH: new Fx(100), UnitCeiling: 200,
+        ArenaW: Fx.FromDouble(100), ArenaH: Fx.FromDouble(100), UnitCeiling: 200,
         Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5);
 
     private static BattleSetup Setup(int maxTicks, params UnitSpec[] units) =>
         new(1UL, "test", ImmutableArray.Create(units), P(maxTicks));
 
     private static UnitSpec U(int slot, int team, double x, double y, UnitStats stats) =>
-        new(slot, team, new Vec2(new Fx(x), new Fx(y)), "test", 1, stats);
+        new(slot, team, new Vec2(Fx.FromDouble(x), Fx.FromDouble(y)), "test", 1, stats);
 
     private static UnitFate Fate(BattleResult r, int slot)
     {

@@ -377,3 +377,142 @@ unchanged; verified by `GoldenHashTests`.
 **Verified by.** `dotnet build -c Release` clean (0 warnings, 0 errors). `dotnet test -c Release` → **42
 passed, 0 failed, 0 skipped**, stable over 3 full-suite runs; the determinism gates specifically **0/10**
 flakes (local, 2026-12-25, ARM64 macOS / .NET 10). Melee goldens confirmed unchanged.
+
+---
+
+## Fx v2 — fixed-point math seam + a .NET 10 JIT builder-codegen bug    (2026-12-26, green & reviewed)
+
+> Pulled forward **before Slice 3** (it closes a determinism-correctness gap, so it blocks nothing after it).
+> This entry also **corrects the Slice-2 entry's root-cause story** — per this log's rule, the fix to an
+> earlier mistake is recorded here, in a later entry, not by rewriting Slice 2.
+
+**Summary.** Reimplemented `Fx` on a `long` fixed-point raw at scale `2^16` (integer ops + integer `sqrt`),
+removing `double` from the entire sim path — so the `FinalStateHash` no longer depends on `double` codegen at
+all. While proving it out, finally bisected the intermittent "two value-identical setups hash differently"
+flake to its **true, single cause**: a **.NET 10 ARM64 optimizing-JIT defect** that miscompiles an inline
+`i % 2` passed directly as a record-constructor argument in a hot loop, storing `Team = -1` after the builder
+tiers up. The Slice-2 "GC-correlated `double`/FP drift" explanation is **retracted as a misdiagnosis**. Fixed
+in the product by hoisting constructor arguments into locals (`Scenarios.MakeSetup` + 3 defensive hoists in
+`BattleSim.Resolve`), guarded permanently by a new **single-threaded Gate 6**, and documented with a saved
+minimal repro. All Slice-2 determinism band-aids (sequential execution, Gate-4 workaround) are removed;
+parallel test execution is restored.
+
+**Files added / changed.**
+- library (`src/Autobattler.Battle/`):
+  - `Fx.cs` — rewritten to fixed-point: `const long Scale = 1<<16`; `readonly long Raw`; `FromRaw` (internal),
+    `FromInt`, `FromFraction(num,den)` (exact integer ratio, product in `Int128`), `FromDouble` (authoring
+    boundary only); `+ - * /`, `< > <= >=`, `Min/Max/Clamp`, `Sqrt`; `Bits => Raw` (the v1
+    `DoubleToInt64Bits`/signed-zero hack is gone). `*` = `(a·b)/Scale`, `/` = `(a·Scale)/b`, both truncating
+    toward zero with the intermediate in `Int128`; `Sqrt` = `isqrt(Raw·Scale)` via a bit-by-bit `Int128`
+    `Isqrt`. Overflow analysis written into the file header (safe for coordinates ≲ 32000 ≫ arenas ≤ 1000).
+    `V` (double view) retained for authoring/tests only, never used in `Resolve`.
+  - `BattleSim.cs` — removed the last `double`/`.V` from the sim loop (the zero-distance guards are raw-epsilon
+    `l.Raw <= 0`; `CeilToInt` is integer-only). **3 defensive constructor-argument hoists** (jitter `Vec2`,
+    `Projectile`, `UnitFate`) + a prominent **JIT-SHAPE GUARD** comment block — see the bug write-up below.
+  - `Vec2.cs` — shape unchanged; now rides the fixed-point `Fx` (`LenSq`, `StepToward`, `AdvanceToRange`,
+    `Clamp` all integer under the hood; guards are raw-epsilon).
+- cli (`src/Autobattler.Battle.Cli/`): `Scenarios.cs` — placement is now exact integer math (`NextCoord` →
+  `Fx.FromFraction((long)v·scale, 2^32)`; melee `Range`/`Speed` via `FromFraction`), so every independent
+  build is byte-identical. The `UnitSpec` constructor arguments are **hoisted into locals** (the `Team = i % 2`
+  hoist is the fix for the JIT bug) with a documenting comment.
+- tests (`tests/Autobattler.Battle.Tests/`): `FxVec2Tests.cs` rewritten for fixed-point (incl. `Isqrt`
+  cases, reference-checked against `(long)Math.Sqrt`); `HashTests.cs` for raw-long `Bits`; `GoldenHashTests.cs`
+  re-pinned (below); `DeterminismGatesTests.cs` adds **Gate 6** and reverts the Gate-4 workaround to the direct
+  two-build form. `CombatTests`/`ProjectileTests`/`InvariantFuzzTests` adjusted for fixed-point authoring.
+  **`xunit.runner.json` deleted** and its `<None Include>` removed from the `.csproj` (band-aid removal).
+- other: `docs/battlesim-spec.md` → **v1.2** (§3 fixed-point + hashing hygiene + a toolchain authoring rule;
+  §5 fixed-point note; §14 cross-machine retargeted to "add a gate"; changelog records the retraction).
+- new: **`repro/dotnet10-jit-ctor-arg-corruption/`** — the standalone minimal repro (`Program.cs`,
+  `Repro.csproj`, `README.md`, `ISSUE.md`). Deliberately **not** in `BattleSim.slnx`, so the solution
+  build/test never touch it; run with `dotnet run -c Release` from that folder.
+
+**Types & public API added / changed.** `Fx` internals + `FromFraction`/`FromRaw` are new; `Fx.Bits` now
+returns the raw `long`. `Vec2`/`UnitSpec`/`UnitStats`/`BattleResult` shapes are **unchanged** — this is an
+internals-and-representation slice, not a type migration. Hash byte-layout *shape* is unchanged (still 8 LE
+bytes per coordinate); only the *values* differ.
+
+**Tests added.** (56 total pass, up from 42.) New: `FxVec2Tests` fixed-point arithmetic + `Isqrt` known-values
+and `(long)Math.Sqrt` cross-check; `DeterminismGatesTests.Gate6_IndependentBuilds_OneHash_SingleThreadedPast-
+Warmup` — builds **1000** value-identical setups INDEPENDENTLY in a **single-threaded** loop under gen-0
+churn + forced GC, asserts **one** hash. **Gate 6 was verified to actually catch the bug**: temporarily
+re-inlining `Team = i % 2` in `MakeSetup` turns it red (6 distinct hashes / 1000 builds); reverted.
+
+**Determinism & hashes.** All 6 gates + the invariant fuzz green; **20/20 full-suite runs, 0 flakes** under
+parallel execution with no GC tuning. **No hash-layout shape change.** **Goldens re-pinned** (1-line
+justification: `Fx` moved from `double` to a `long` fixed-point raw, so each position's hashed `Bits` changed
+representation — a REPRESENTATION change, not behavior: both scenarios' outcomes are byte-identical to Slice 1,
+asserted in `CombatTests`):
+- 1v1 (TeamAWin, A at 20 hp, 16 ticks): `bb3a…991fc` → `ba412ac4c54e853a2493f4286f8ee436bdbb83ad24e50e5257da7d6c189959e0`
+- mutual-kill (Draw, both die tick 0): `de64…a17a` → `3a7bf2bb1ad355557c6f08971cfc37a50ae86dba38467fb6888ff0eee2e51d55`
+
+The Pcg32 KAT (seed 42 / seq 54) is unchanged. These still include the placeholder jitter and **re-pin again
+in Slice 4** when it is removed.
+
+### The bug — full arc, and the retraction
+
+> **RETRACTION of the Slice-2 finding.** Slice 2 reported a "GC-correlated in-process `double`/FP divergence
+> (~9–28% under churn)" and blamed a gen-0 GC perturbing a position ~1 ULP. **That was a misdiagnosis.** The
+> real cause was a **single** defect: `Scenarios.MakeSetup` passed `i % 2` inline as the `Team` argument of a
+> `UnitSpec` record constructor, and the JIT miscompiled that store, emitting `Team = -1` on some units after
+> the builder method tiered up — so two "value-identical" setups were not actually identical. The 1:1
+> correlation measured during the hunt (resolve-diff ↔ input-diff, 4090/4090) points to one cause, the
+> builder; the earlier work only looked GC-related because the diffs it compared were **position-only and
+> never checked `Team`** — that omission is what sent Slice 2 down the GC/FP path. No independent `double`/GC
+> drift was ever demonstrable (and the `double` path is now gone, so it cannot be re-tested); the GC/FP story
+> is dropped. Fixed-point `Fx` is still the right call — it removes the whole FP-nondeterminism *class* as a
+> possible failure mode — it just was **not** what was failing here.
+
+**Proof the verdict is a JIT bug, not a race or UB in our code** (cheapest discriminator first):
+1. **Standalone single-threaded repro, outside the project, no test framework, default GC, 100% safe managed
+   code** (`repro/dotnet10-jit-ctor-arg-corruption/`): `199880 / 200000` builds corrupted, first failure at
+   iteration **120** (= the tier-1 recompilation onset). Reproduces → not harness-, not framework-dependent.
+2. **Sequential vs parallel:** the single-threaded loop reproduces ~100%; the **same work under
+   `Parallel.For` is 0 / 200000**. Parallel *masks* it — the opposite of a data-race signature — so it is
+   **not a race**. No shared mutable state exists in the repro (fresh per-iteration allocations, no
+   static/Span/stackalloc/unsafe), so it is **not UB in our code** either.
+3. **Latest patch:** reproduces **identically on .NET 10.0.15 and 10.0.16** (199880/200000, onset 120); SDK
+   10.0.404, osx-arm64, macOS 15.7.4. Disappears under Debug / `<Optimize>false</Optimize>` /
+   `DOTNET_TieredCompilation=0` / `[MethodImpl(NoOptimization)]` — i.e. only the optimizing JIT is affected.
+4. **Verdict = (B) a genuine .NET 10 ARM64 optimized-codegen defect.** Minimal repro saved in-repo; draft
+   upstream report in `repro/.../ISSUE.md` (to be filed at dotnet/runtime — link added on filing).
+
+**Production risk (why the `Resolve` hoists matter).** The same shape — an inline arithmetic/ternary passed
+directly as a constructor argument in a hot tiered loop — exists in `BattleSim.Resolve` in 3 places (the
+jitter `Vec2`, the `Projectile`, the `UnitFate`). They are **currently benign** (all 16 exact-HP/tick
+behavioral + golden tests pass, and same-object resolve is bit-stable), but it is the identical latent
+silent-corruption trigger, so all three are **defensively hoisted into locals** with a loud JIT-SHAPE GUARD
+comment. **Authoring rule, now in spec §3:** in hot loops, hoist arithmetic into a named local before passing
+it to a constructor or method. **Future meta / seam code must follow it.**
+
+**Decisions & deviations.**
+- **Keep Fx v2 and the hoist** (both are the fix). The hoist is a permanent correctness measure, not a
+  temporary mitigation — the bug is real and in the toolchain, not in our logic.
+- **Gate 6 is deliberately single-threaded** with `N = 1000` (well past the ~120 tier-up onset). Parallel
+  execution MASKS the defect, so a `Parallel.For` here would be a false-safety test; the comment says so in
+  bold. Suite-level parallelism is fine (and restored) — only *this gate's own loop* must stay single-threaded.
+- **Band-aids removed:** `xunit.runner.json` (sequential execution) deleted; Gate 4 back to the direct
+  two-build comparison; no GC tuning anywhere. The Slice-2 gotcha "don't delete xunit.runner.json / don't
+  simplify Gate 4" is **superseded** — it was guarding against the misdiagnosed GC/FP flake; with the real
+  cause fixed, sequential execution was actually what *exposed* the bug, and parallel is clean.
+
+**Gotchas.**
+- **Always diff the FULL canonical input/hash, never positions only.** Position-only diffing hid the `Team`
+  corruption and cost an entire detour. If determinism ever regresses, compare the whole `BattleSetup` /
+  `FinalStateHash`, every field.
+- **Parallelism can hide a codegen bug, not just expose a race.** Here `Parallel.For` dropped a ~100%
+  reproduction to 0%. Don't treat "passes in parallel" as "is correct."
+- `Fx.FromDouble` is authoring-only (round-to-nearest, ties away); for values derived from data use
+  `FromFraction` (exact integer ratio) so independent builds stay byte-identical.
+
+**For the next slice (Slice 3 — structures / towers / castle).**
+- Append structure state (`hp, alive`) to the hash **after** the per-unit block and **before** `sim.State` —
+  a deliberate golden re-pin; justify in the PR. `BattleResult.StructureFates` / `BattleSetup.Structures` are
+  still not added (do it here).
+- **Movement jitter is still present** (remove in Slice 4). The cross-machine reproducibility gate is still
+  deferred (spec §14) — fixed-point makes it plausible but it is unproven.
+- **Obey the JIT-SHAPE GUARD** for any new record/ctor construction inside a loop: hoist arithmetic to a local.
+
+**Verified by.** `dotnet build -c Release` clean (0 warnings). `dotnet test -c Release` → **56 passed, 0
+failed, 0 skipped**; **20/20** full-suite runs green with **0 flakes** (parallel, no GC tuning). Gate 6
+proven to fail when the `Team` arg is re-inlined. Standalone repro reproduces on .NET **10.0.15** and
+**10.0.16** (199880/200000, onset iter 120). Local, 2026-12-26, ARM64 macOS / .NET SDK 10.0.404 (host 10.0.15).
