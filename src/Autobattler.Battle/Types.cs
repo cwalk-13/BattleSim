@@ -49,13 +49,23 @@ public sealed record StructureSpec(
 
 /// <summary>
 /// Battle-wide knobs. <c>SuddenDeathTick</c>/<c>UnitCeiling</c> are carried for Slice 5; <c>Movement</c>
-/// is carried for Slice 4 (Slice 1 runs <see cref="MovementModel.Free2D"/> inline); <c>Targeting</c> and
-/// <c>RetargetEveryTicks</c> are consumed now (spec §7). Per-unit <c>Speed</c> lives on <see cref="UnitStats"/>.
+/// selects the <see cref="IMovementStrategy"/> (Slice 4); <c>Targeting</c> and <c>RetargetEveryTicks</c> are
+/// consumed now (spec §7). Per-unit <c>Speed</c> lives on <see cref="UnitStats"/>.
+/// <para>
+/// <c>DamageVariancePct</c> is the ruleset's optional damage-variance (spec §8: "± sim-stream variance … if
+/// the ruleset defines it"), the genuine <c>sim</c>-stream combat consumer that replaces Slice 0–3's
+/// placeholder movement jitter (Slice 4). <b>Default 0 ⇒ OFF ⇒ flat damage, and NOT A SINGLE sim draw</b>,
+/// so default/production behaviour is fully deterministic-from-stats (proven by
+/// <c>VarianceTests.VarianceOff_DrawsNothingFromSimStream</c>). When <c>&gt; 0</c>, each fired attack scales
+/// its damage by a factor in <c>[100 − pct, 100 + pct] / 100</c> from one <c>sim</c> draw, in ascending-
+/// SlotIndex attack order. It is a trailing optional so existing call sites are unaffected.
+/// </para>
 /// </summary>
 public sealed record BattleParams(
     int TickHz, int MaxTicks, int SuddenDeathTick,
     Fx ArenaW, Fx ArenaH, int UnitCeiling,
-    MovementModel Movement, TargetingRule Targeting, int RetargetEveryTicks);
+    MovementModel Movement, TargetingRule Targeting, int RetargetEveryTicks,
+    int DamageVariancePct = 0);
 
 public sealed record BattleSetup(
     ulong Seed,

@@ -651,3 +651,131 @@ Slice 4** when it is removed (that will move CastleFall too).
 **Verified by.** `dotnet build -c Release` clean (0 warnings). `dotnet test -c Release` → **68 passed, 0
 failed, 0 skipped**. Determinism-gate filter **5/5** green. CLI: seed 7 reproducible, seed 8 distinct. Melee
 goldens confirmed unchanged; CastleFall golden pinned. Local, 2026-12-26, ARM64 macOS / .NET SDK 10.0.404.
+
+---
+
+## Slice 4 — Movement abstraction + Free2D hardening    (2026-12-26, green & reviewed)
+
+**Summary.** Extracted movement behind an `IMovementStrategy` seam (spec §6): `Free2D` is v1, with `Lane` /
+`Side1D` as compiled-in constrained drop-ins. **Removed the placeholder movement jitter** and wired the
+**real sim-stream combat consumer** in its place — a default-off ruleset damage-variance knob
+(`BattleParams.DamageVariancePct`). Also **fixed a latent separation bug** discovered while hardening Free2D:
+the nudge was inverted and pulled same-team units *together*; it now pushes them *apart* (spec §6). The three
+goldens re-pin for the jitter removal; all 6 determinism gates + the invariant fuzz stay green (74 tests, up
+from 68).
+
+**Files added / changed.**
+- library (`src/Autobattler.Battle/`):
+  - `Movement.cs` (NEW) — `ArenaBounds`; `internal readonly ref struct MoveContext` (read-only Pos/Team/Alive +
+    structure Pos/Radius/Alive spans + arena); `internal interface IMovementStrategy` with
+    `Vec2 NextPosition(i, current, target, hasTarget, speed, stopAt, in MoveContext)` and a static `For(MovementModel)`
+    switch factory (no Dictionary; stateless singletons); `Free2D` (advance-to-stop + separation + arena clamp +
+    footprint clamp; the `Separation` + `ClampOutOfStructures` helpers + `SeparationCap` moved here from
+    `BattleSim`); `Lane` (x pinned, advance y); `Side1D` (y pinned, advance x).
+  - `BattleSim.cs` — move phase now resolves the target point + stop distance (unit ⇒ `Range`, structure ⇒
+    `Range + Radius`) and delegates to the strategy (hoisted `move` / `arena` / `variance` above the tick loop;
+    a per-tick `MoveContext` over the tick-start snapshot). Jitter draw + apply deleted. Attack phase rolls
+    damage once per fired attack (unit AND armed-tower) via the new `RollDamage`. `Separation` /
+    `ClampOutOfStructures` / `JitterMag` / `SeparationCap` removed (moved / deleted); `WithinRadius` kept.
+  - `Types.cs` — `BattleParams` gains a **trailing optional** `int DamageVariancePct = 0` (so every existing
+    call site compiles unchanged).
+- cli (`src/Autobattler.Battle.Cli/`): `Scenarios.cs` — `MakeSetup` sets `DamageVariancePct: 25`, so the
+  shared gate/CLI setup makes the sim stream the genuine gameplay driver (Gate 3/5 now exercise sim→outcome).
+- tests (`tests/Autobattler.Battle.Tests/`): `VarianceTests.cs` (NEW, 2 tests); `MovementStrategyTests.cs`
+  (NEW, 4 tests); `GoldenHashTests.cs` (3 goldens re-pinned + comment); `InvariantFuzzTests.cs` (random
+  `DamageVariancePct` 0–50 per setup).
+- docs: `battlesim-spec.md` → **v1.3** (§6 realized signature + Free2D/Lane/Side1D + corrected separation; §8
+  names `DamageVariancePct`; changelog). `CLAUDE.md` status updated (Slice 4 done; jitter gone).
+
+**Types & public API added / changed.** `BattleParams.DamageVariancePct` (public, trailing default 0). `ArenaBounds`
+(public value type). `IMovementStrategy` / `MoveContext` / `Free2D` / `Lane` / `Side1D` are **internal**
+(selection is via the public `MovementModel` enum; tests reach them through `BattleParams.Movement` +
+`InternalsVisibleTo`). The §6 interface deviates from the v1.1 sketch `DesiredStep(i, pos, team, targetSlot,
+stepDist, arena)` — see Decisions. No hash-layout change.
+
+**Tests added.** (74 total, up from 68.)
+- `VarianceTests.VarianceOff_IsFlat_AndDrawsNothingFromSimStream` — variance 0 ⇒ castle `RemainingHp` **900**
+  (flat 100) AND final `sim` state **== `Pcg32.Seed(seed,1)`** (zero draws ⇒ deterministic-from-stats).
+- `VarianceTests.VarianceOn_VariesDamage_WithinBand_ConsumesSimStream_AndIsReproducible` — variance 50, atk 100:
+  across seeds 1–12 castle `RemainingHp ∈ [850,950]`, each reproducible, `sim` state **advanced**, and **≥2
+  distinct** surviving-HP values (the sim draw drives the OUTCOME — the live half of the two-stream split,
+  paired with Gate 4).
+- `MovementStrategyTests.Free2D_MovesOnBothAxes` (control) / `Lane_PinsX_AdvancesTowardTargetY` /
+  `Side1D_PinsY_AdvancesTowardTargetX` — the no-2-D-leak proof: swapping only `BattleParams.Movement` pins one
+  axis (exact `.Raw` equality) while the other advances; Free2D moves both.
+- `MovementStrategyTests.Separation_PushesSameTeamUnitsApart_Capped_AndDeterministic` — two same-team units
+  0.4 apart end **apart** (lower slot → −x, higher → +x; `dx ∈ (0.4, 1.5)` — capped, settles ~1.0), y
+  unchanged, reproducible.
+- `InvariantFuzzTests` — now randomizes `DamageVariancePct` 0–50, so no-NaN / always-terminates / reproducible
+  all hold with the variance consumer engaged.
+
+**Determinism & hashes.** All 6 gates + the invariant fuzz green; determinism-gate filter **3/3** clean (no
+flakes), full suite 74/74. **No hash byte-layout change** (movement writes the same `pos`; variance writes the
+same `hp`/`sHp`/`sim.State` fields). **Three goldens re-pinned** (justification: Slice 4 removed the placeholder
+jitter, so units no longer carry the accumulated ±0.001/tick X perturbation and the sim stream is no longer
+advanced by the per-tick jitter draw — a deliberate behavior change, isolated from the hash-neutral
+extraction; observable outcomes are byte-identical to Slice 3 and still asserted in CombatTests/StructureTests;
+the separation fix does NOT move these, as none has a same-team adjacency):
+- OneVsOne:   `ba41…59e0` → `13f3260cd779654dd79b6407219115622ee2263a6d83407db8e86f273bee1484`
+- MutualKill: `3a7b…1d55` → `1d4eff942f8237aa9508c0813dd6e09cd970d5b3a5b8e0179d40278e4068459c`
+- CastleFall: `cc43…10e9` → `80dbc741fdc01377c46b0e39b4cc23cb08e2f04bdab40f18b0f099dbbbfdb3e8`
+
+The Pcg32 KAT is unchanged. Variance stays OFF in all golden/exact-assert scenarios (so they remain
+bit-exact and draw nothing); it is ON only in `MakeSetup` (gates) and the fuzz.
+
+**Decisions & deviations.**
+- **`IMovementStrategy` signature realized, not copied (spec §6).** The v1.1 sketch
+  `DesiredStep(i, ReadOnlySpan<Vec2> pos, ReadOnlySpan<int> team, int targetSlot, Fx stepDist, ArenaBounds)`
+  omitted the `range`, `alive` and structure-footprint inputs the real `Free2D` needs, and implied the strategy
+  resolves the target from `pos[targetSlot]`. Shipped instead: the CALLER owns target *resolution* (the
+  unit/structure handle decode + `Range`/`Range+Radius` stop geometry — that is targeting/combat, not a
+  movement-model concern) and hands the strategy a resolved `target` point, `hasTarget`, `speed` and `stopAt`;
+  the strategy reads the SoA via a `MoveContext` of read-only spans and returns the clamped next **position**.
+  Spec bumped to v1.3 to match (spec wins — I updated it rather than silently diverging).
+- **Separation bug fixed (hardening).** Slices 0–3 computed `d.StepToward(origin, cap) * -1` = `−d + unit(d)·cap`
+  — dominated by `−d`, so it pulled same-team units TOGETHER (probe: two units 0.4 apart collapsed to
+  coincident, finalDist ≈ 3e-5). Corrected to `origin.StepToward(d, cap)` = `unit(d)·cap` (a capped step
+  directly away from the neighbour). Spec §6 requires "so sprites don't fully stack", so this is spec
+  compliance, squarely in Slice 4's "Free2D hardening". It does **not** move the pinned goldens (no same-team
+  adjacency in any) but **does** change the unpinned, property-asserted determinism-gate trajectories.
+- **Damage variance as the sim-stream consumer (user decision, 2026-12-26).** Removing the jitter needed a real
+  gameplay sim consumer so the two-stream split is *tested* (Gate 4 proves cosmetic draws DON'T change the
+  hash; nothing proved sim draws DO via gameplay). `DamageVariancePct` is a battle-wide ruleset knob,
+  **default 0 = off** ⇒ flat damage with **zero** sim draws (exact-assert tests + goldens stay bit-exact and
+  deterministic-from-stats); when on, ONE draw per fired attack scales damage by `[100−pct,100+pct]/100`
+  (Int128-safe, floored at 0), in ascending-`SlotIndex` order. It is a **trailing optional** param so no
+  existing `BattleParams` call site changed. Note: with the jitter gone, Gate 5 would in fact still pass
+  trivially (the hash serializes the seed-dependent initial `sim.State`), so the variance consumer is about
+  making the gate test the *real* thing, not about keeping it green.
+- **Footprint clamp moved into the strategy** (Slice 3 left this open): it is the strategy's last step
+  (`Free2D` clamps arena then footprints), so a constrained model (Lane/Side1D) could override the whole
+  movement pipeline. Behaviour is identical to Slice 3's inline clamp.
+- **Variance applies to armed-tower fire too** (consistency); `MakeSetup`'s castles are inert, so only unit
+  attacks roll there.
+
+**Gotchas.**
+- **Extraction is behavior-preserving; jitter removal + separation fix are the only behavior changes.** Proof:
+  on first run only the 3 golden tests failed (new hashes) while every exact-outcome test (CombatTests /
+  StructureTests / ProjectileTests, all variance-off) passed unchanged — so the move-phase extraction changed
+  no combat trajectory. Keep variance OFF in any new exact-assert/golden scenario.
+- **Don't re-inline the separation sign.** `origin.StepToward(d, cap)` is "away from the neighbour"; the old
+  `d.StepToward(origin, cap) * -1` is the inverted (pull-together) form — see `MovementStrategyTests`.
+- `RollDamage` draws **only** when `pct > 0`. If you add another sim consumer, keep it gated and ascending-
+  SlotIndex ordered, or Gate 1/2/6 (determinism) and the goldens move.
+- `MoveContext` is a `ref struct` built over the tick-start `pos` (before the `(pos,next)` swap); never build
+  it over the half-written `next` buffer or movement stops being order-independent.
+
+**For the next slice (Slice 5 — spatial grid, guards, perf).**
+- The nearest-enemy / separation / AoE queries are still O(n²)/O(n·m) naive — Slice 5 adds the uniform
+  spatial-hash grid (>~100 units) with the **grid ≡ naive byte-identical-hash** equivalence test. Separation
+  now reads same-team neighbours within 1.0 unit via the `MoveContext` spans; a grid must feed the strategy the
+  same candidate set (sorted by `SlotIndex`) to stay byte-identical.
+- Implement the battle-length guards (soft cap → sudden-death ramp using `SuddenDeathTick` → hard cap
+  `MaxTicks`) and `UnitCeiling` enforcement; add the perf assertion for a 200-unit battle and run the gates at
+  200 units. The sudden-death ramp is a new state write — decide if/how it interacts with the hash (it will).
+- Movement is now fully behind `IMovementStrategy`; a grid-backed neighbour query belongs in/behind the
+  strategy + `MoveContext`, not scattered in `Resolve`.
+
+**Verified by.** `dotnet build -c Release` clean (0 warnings, 0 errors). `dotnet test -c Release` → **74
+passed, 0 failed, 0 skipped**; determinism-gate filter **3/3** runs green, 0 flakes. CLI: seed 7 reproducible
+(`e7ae0f12…`), seed 8 distinct (`e8437aa3…`). Local, 2026-12-26, ARM64 macOS / .NET SDK 10.0.404.

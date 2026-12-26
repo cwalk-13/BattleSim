@@ -1,4 +1,4 @@
-# BattleSim — specification (v1.2)
+# BattleSim — specification (v1.3)
 
 Status: **build-ready spec**, written to the locked decisions. No real combat built yet; the near-empty
 harness from the determinism spike is its proven skeleton.
@@ -171,22 +171,30 @@ rewrite.
 
 ## 6. Movement model — pluggable
 
-`BattleParams.Movement` selects an `IMovementStrategy` with a stable, model-agnostic shape:
+`BattleParams.Movement` selects an `IMovementStrategy` with a stable, model-agnostic shape. The signature
+below is what **Slice 4 realized**; it deviates from the v1.1 sketch (`DesiredStep(i, pos, team, targetSlot,
+stepDist, arena)`) because that sketch omitted inputs the real `Free2D` needs — the unit's `range` and the
+`alive` / structure-footprint views — and because the caller (not the strategy) owns target *resolution*
+(the unit/structure handle decode and `range` + `radius` stop geometry), handing the strategy a resolved
+target point and stop distance. The strategy returns the unit's next *position* (already clamped):
 
 ```csharp
 interface IMovementStrategy {
-    Vec2 DesiredStep(int i, ReadOnlySpan<Vec2> pos, ReadOnlySpan<int> team,
-                     int targetSlot, Fx stepDist, ArenaBounds arena);
+    // Caller resolves the target point + stop distance; the strategy decides HOW to move (deterministic).
+    Vec2 NextPosition(int i, Vec2 current, Vec2 target, bool hasTarget, Fx speed, Fx stopAt, in MoveContext ctx);
+    // MoveContext = read-only spans (Pos / Team / Alive + structure Pos/Radius/Alive) + ArenaBounds.
 }
 ```
 
-- **v1 = `Free2D`:** steer straight toward the target; stop at `range`; add a **capped separation nudge** from
-  nearby same-team units (so sprites don't fully stack); clamp to arena and out of structure footprints. No
-  boids, no pathfinding, no physics engine, **no RNG**.
-- **Designed-for drop-ins (not built):** `Lane` (x constrained to a column; advance in y) and `Side1D`
-  (movement on one axis). Both are the same `IMovementStrategy` with constrained output — **1-D = constrained
-  2-D, same core.** Nothing in the loop, targeting, or combat may assume 2-D freedom beyond what the strategy
-  returns.
+- **v1 = `Free2D` (built, Slice 4):** steer straight toward the target; stop at `stopAt` (`range` for a unit
+  target, `range + radius` for a structure); add a **capped separation nudge** pushing *apart* from nearby
+  same-team units (so sprites don't fully stack); clamp to arena, then out of structure footprints (applied
+  last). No boids, no pathfinding, no physics engine, **no RNG** — once combat lands the sim stream feeds
+  damage variance (§8), never movement.
+- **Designed-for drop-ins (compiled-in stubs, Slice 4):** `Lane` (x pinned to a column; advance in y) and
+  `Side1D` (movement on one axis) implement the same interface with constrained output — **1-D = constrained
+  2-D, same core.** Nothing in the loop, targeting, or combat assumes 2-D freedom beyond what the strategy
+  returns; a test swaps in Lane/Side1D and sees one axis pinned while targeting/combat run unchanged.
 
 ## 7. Targeting
 
@@ -199,8 +207,10 @@ interface IMovementStrategy {
 
 ## 8. Combat
 
-- **HP / damage:** `long`. Damage = attacker `atk` (± sim-stream variance / crit if the ruleset defines it),
-  applied as `pendingDamage` per §3 / §4.
+- **HP / damage:** `long`. Damage = attacker `atk` (± sim-stream variance / crit if the ruleset defines it —
+  realized in Slice 4 as `BattleParams.DamageVariancePct`, **default 0 = off ⇒ flat damage and no sim draw**;
+  when `> 0`, each fired attack scales by a factor in `[100 − pct, 100 + pct] / 100` from one sim draw, in
+  ascending-`SlotIndex` attack order), applied as `pendingDamage` per §3 / §4.
 - **Attack cooldowns:** integer tick counters per unit (`cooldownTicks` from stats); an attack fires when
   `≤ 0`, then resets.
 - **Projectiles:** **homing / guaranteed-hit.** At fire time compute arrival tick =
@@ -394,3 +404,9 @@ boundary), hashing hygiene restated for fixed-point (no signed-zero/NaN), a tool
 the single-threaded Gate 6, and retargets the cross-machine item from "swap the math" to "add a cross-machine
 gate". **NOTE:** the Slice-2 build-log's GC/FP in-process-divergence finding is **RETRACTED** — the true,
 single cause was a JIT-miscompiled builder argument, not `double`/GC drift (see build-log "Fx v2").*
+
+*v1.3 adds (Slice 4): the realized `IMovementStrategy` signature (§6) and its `Free2D` / `Lane` / `Side1D`
+implementations (jitter removed — `Free2D` is RNG-free, with the separation nudge corrected to push same-team
+units *apart*), and the ruleset damage-variance consumer `BattleParams.DamageVariancePct` (§8, default-off),
+which replaces the placeholder movement jitter as the sim-stream consumer so a sim draw now genuinely drives
+the outcome.*

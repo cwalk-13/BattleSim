@@ -13,10 +13,11 @@ the meta game, the roster→battle seam, and rendering are **out of scope** and 
 
 ## Current status — read first
 
-- **Slices 0–2 are built, green & reviewed.** Solution `BattleSim.slnx` (the .NET 10 XML solution format),
-  library `src/Autobattler.Battle`, a minimal runner `src/Autobattler.Battle.Cli`, xUnit tests
-  `tests/Autobattler.Battle.Tests`, and GitHub Actions CI (`.github/workflows/ci.yml`). `dotnet build` /
-  `dotnet test` are clean (42 tests); all 5 determinism gates + the invariant fuzz pass.
+- **Slices 0–4 are built, green & reviewed** (plus the fixed-point `Fx` v2 swap, pulled in before Slice 3).
+  Solution `BattleSim.slnx` (the .NET 10 XML solution format), library `src/Autobattler.Battle`, a minimal
+  runner `src/Autobattler.Battle.Cli`, xUnit tests `tests/Autobattler.Battle.Tests`, and GitHub Actions CI
+  (`.github/workflows/ci.yml`). `dotnet build` / `dotnet test` are clean (74 tests); all **6** determinism
+  gates + the invariant fuzz pass.
 - **Slice 1 landed real melee combat** — the §4 tick loop (retarget → move → attack → death → end-check):
   per-unit `UnitStats`, sticky targeting, advance-to-range `Free2D` movement, flat-damage melee via
   `pendingDamage` + tick-start HP snapshot, integer cooldowns, a death phase that resolves mutual kills,
@@ -26,16 +27,29 @@ the meta game, the roster→battle seam, and rendering are **out of scope** and 
   guaranteed-hit projectiles resolved on a computed arrival tick (`ceil(dist / projectileSpeed / dt)`) in a
   new projectile-resolve phase (point or `SplashRadius` AoE, enemies by ascending slot); orphan ⇒ fizzle,
   dead shooter's shot still lands. Projectiles are **not hashed**, so the melee goldens are unchanged.
-- **⚠ Known v1 limitation (double seam):** on this runtime (ARM64 / .NET 10) a gen-0 GC inside the FP tick
-  loop can perturb a position ~1 ULP, so two *independently-built* identical setups can hash differently in
-  one busy process (~9–28% under churn). It does **not** affect same-object re-resolve or a fresh process
-  doing one resolve (the real verifier path) — CI stays green. **Fixed-point `Fx` v2 removes it** (integer
-  math can't be GC-perturbed). See `docs/build-log.md` Slice 2 for the full bisection. The gates and the
-  sequential-execution test config account for this; don't "simplify" them back.
-- **Still NOT built (next slices):** structures/towers/castle (**Slice 3**), the `IMovementStrategy` interface
-  extraction + jitter removal (**Slice 4**), and the spatial grid + sudden-death ramp + `UnitCeiling` + full
-  CLI (**Slice 5**). The **placeholder movement jitter is still present** (it is the sim-stream consumer
-  until combat variance lands; remove in Slice 4).
+- **Fixed-point `Fx` v2 landed** (`long` raw at scale 2^16; integer ops + integer `sqrt`; doubles only at the
+  authoring boundary). The sim path has **no `double`**, so the hash doesn't depend on FP codegen at all.
+  ⚠ **The Slice-2 "GC-correlated double/FP divergence" is RETRACTED** — the real, single cause was a .NET 10
+  ARM64 JIT defect miscompiling an inline `i % 2` record-ctor argument in `Scenarios.MakeSetup` (stored
+  `Team = -1`). Mitigation: **hoist arithmetic into a named local before any ctor/method arg in a hot/tiered
+  loop** (the JIT-SHAPE GUARD); guarded permanently by the single-threaded **Gate 6**. Minimal repro in
+  `repro/dotnet10-jit-ctor-arg-corruption/`. The old sequential-execution band-aid is gone (parallel is clean).
+- **Slice 3 landed structures** — a second SoA (towers / castle): static, space-occupying (`Radius` disc that
+  units clamp out of), targetable/damageable; armed towers (`Weapon != null`) attack enemy units; a destroyed
+  `IsCastle` castle ends the battle (§11). `targetSlot` is an encoded handle (`[0,n)`=unit, `[n,n+m)`=structure,
+  `-1`=none). The hash appends a per-structure `{hp, alive}` block **after** the per-unit block — **empty at
+  m=0, so the Slice-1/2 goldens are unchanged**. Mid-battle spawning (spec §14) is now **decided IN** → Slice 6
+  (`docs/battlesim-summoning-spec.md`); `SpawnSpec` not added yet.
+- **Slice 4 landed the movement abstraction + Free2D hardening** — movement is behind `IMovementStrategy`
+  (`Movement.cs`: `Free2D` v1, `Lane` / `Side1D` constrained stubs, selected by `BattleParams.Movement` via a
+  switch). The **placeholder jitter is gone**; the real sim-stream consumer is a **default-off** ruleset
+  damage-variance knob `BattleParams.DamageVariancePct` (off ⇒ flat damage, zero sim draws). The separation
+  nudge was **fixed** (it was inverted — pulled same-team units together; now pushes apart). The three goldens
+  re-pinned for the jitter removal; no hash-layout change.
+- **Still NOT built (next slices):** the spatial grid + sudden-death ramp + `UnitCeiling` + full
+  `resolve setup.json → result.json` CLI (**Slice 5**), and mid-battle spawning (**Slice 6**, decided IN —
+  `docs/battlesim-summoning-spec.md`). Queries are still naive O(n²)/O(n·m); the grid must stay byte-identical
+  to the naive reference (grid ≡ naive equivalence test).
 - **Engine kernel copied in.** `src/Autobattler.Battle/Pcg32.cs` is a **verbatim copy** of the engine's
   `src/TabletopEngine.Core/Rng.cs` (only the namespace changed — copied, never referenced). The KAT
   matches the engine: `Pcg32Tests.MatchesEngineRng` compares it against a pristine copy of the engine
