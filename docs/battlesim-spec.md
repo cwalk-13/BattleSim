@@ -315,6 +315,13 @@ Win / lose / draw (approved):
 - **Timeout:** at `SuddenDeathTick` the ramp begins; if `MaxTicks` is reached with both sides alive, decide by
   greater surviving HP fraction, else `Draw`.
 
+> **Fidelity flag — reconcile before locking the combat model (`docs/9-kings-reference.md` §B.1).** 9 Kings is
+> asymmetric **wave-defense**: you survive a year by clearing the attacking wave and lose a life when any enemy
+> reaches your Capital — there is **no enemy castle to destroy.** The symmetric enemy-castle win/loss model above
+> is therefore a flagged conflict against the reproduction target, not a locked decision; likely resolved via a
+> pluggable win-condition seam (and it reframes the Slice-5 sudden-death ramp — ramp attackers, not a nonexistent
+> enemy castle). Don't silently keep either model — see §B.1.
+
 **Outcome → meta life-damage** (the scalar re-entry; approved default):
 on a **loss**, `PlayerLifeDamage = min(LifeCap, ceil(survivingEnemyCount / Divisor))`; on a **win**, `0`.
 
