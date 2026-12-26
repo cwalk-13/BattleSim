@@ -71,6 +71,38 @@ public static class BattleSim
             targetSlot[i] = -1; alive[i] = u.Stats.MaxHp > 0; kills[i] = 0; extSlot[i] = u.SlotIndex;
         }
 
+        // Structures as a SECOND SoA (spec §5): static, occupy space (a Radius disc), targetable/damageable,
+        // and — if armed (Weapon != null) — attacking. Loaded in ascending SlotIndex (own identity space,
+        // separate from units'). Only sHp / sAlive are hashed (spec §3); sCooldown / sTarget are internal,
+        // deterministic, NOT hashed (like a unit's live cooldown, they are recomputed every run from the seed).
+        var structs = setup.Structures.IsDefaultOrEmpty
+            ? ImmutableArray<StructureSpec>.Empty
+            : setup.Structures;
+        int m = structs.Length;
+
+        var sOrder = new int[m];
+        for (int i = 0; i < m; i++) sOrder[i] = i;
+        Array.Sort(sOrder, (a, b) => structs[a].SlotIndex.CompareTo(structs[b].SlotIndex));
+
+        var sPos      = new Vec2[m];
+        var sHp       = new long[m];
+        var sRadius   = new Fx[m];
+        var sTeam     = new int[m];
+        var sIsCastle = new bool[m];
+        var sWeapon   = new UnitStats?[m];
+        var sAlive    = new bool[m];
+        var sCooldown = new int[m];
+        var sTarget   = new int[m];
+        var sExtSlot  = new int[m];
+        for (int i = 0; i < m; i++)
+        {
+            var s = structs[sOrder[i]];
+            sPos[i] = s.Pos; sHp[i] = s.MaxHp; sRadius[i] = s.Radius; sTeam[i] = s.Team;
+            sIsCastle[i] = s.IsCastle; sWeapon[i] = s.Weapon; sAlive[i] = s.MaxHp > 0;
+            sCooldown[i] = 0; sTarget[i] = -1; sExtSlot[i] = s.SlotIndex;
+        }
+        var sPending = new long[m];
+
         var sim      = Pcg32.Seed(setup.Seed, 1);     // gameplay stream (id 1)
         var cosmetic = Pcg32.Seed(setup.Seed, 2);     // view-only (id 2); must NOT affect the hash
 
@@ -87,13 +119,24 @@ public static class BattleSim
         for (int tick = 0; tick < p.MaxTicks; tick++)
         {
             // 1 — RETARGET (spec §7): sticky; re-pick on cadence, or immediately when the target is gone.
+            // A unit targets the nearest living enemy among UNITS AND STRUCTURES; the target handle encodes
+            // which ([0,n)=unit, [n,n+m)=structure — see NearestTarget / TargetStale). Armed towers target
+            // the nearest enemy UNIT.
             for (int i = 0; i < n; i++)
             {
                 if (!alive[i]) continue;
                 int t = targetSlot[i];
-                bool stale = t < 0 || !alive[t] || team[t] == team[i];
+                bool stale = TargetStale(t, team[i], n, alive, team, sAlive, sTeam);
                 if (stale || tick % p.RetargetEveryTicks == 0)
-                    targetSlot[i] = NearestEnemy(i, pos, team, alive);
+                    targetSlot[i] = NearestTarget(pos[i], team[i], pos, team, alive, sPos, sTeam, sAlive, n);
+            }
+            for (int s = 0; s < m; s++)
+            {
+                if (!sAlive[s] || sWeapon[s] is null) continue;
+                int t = sTarget[s];
+                bool stale = t < 0 || !alive[t] || team[t] == sTeam[s];
+                if (stale || tick % p.RetargetEveryTicks == 0)
+                    sTarget[s] = NearestEnemyUnit(sPos[s], sTeam[s], pos, team, alive);
             }
 
             // 2 — MOVE (Free2D, deterministic): advance toward target to range, placeholder jitter, capped
@@ -102,7 +145,21 @@ public static class BattleSim
             {
                 if (!alive[i]) { next[i] = pos[i]; continue; }
                 int t = targetSlot[i];
-                Vec2 step = t < 0 ? pos[i] : pos[i].AdvanceToRange(pos[t], stats[i].Speed, stats[i].Range);
+                Vec2 step;
+                if (t < 0)
+                {
+                    step = pos[i];
+                }
+                else if (t < n)                                  // target is a unit: stop at Range
+                {
+                    step = pos[i].AdvanceToRange(pos[t], stats[i].Speed, stats[i].Range);
+                }
+                else                                             // target is a structure: stop at Range + Radius
+                {
+                    int ts = t - n;
+                    Fx effRange = stats[i].Range + sRadius[ts];  // hoisted — JIT-SHAPE GUARD
+                    step = pos[i].AdvanceToRange(sPos[ts], stats[i].Speed, effRange);
+                }
 
                 // PLACEHOLDER sim-stream consumer (gate 5 seed-sensitivity before combat variance exists).
                 // Slice 1 keeps flat damage, so the jitter is still the sim-stream consumer. REMOVE in Slice 4
@@ -114,7 +171,11 @@ public static class BattleSim
                 step += new Vec2(jitterX, Fx.Zero);
 
                 step += Separation(i, pos, team, alive);
-                next[i] = step.Clamp(p.ArenaW, p.ArenaH);
+                step  = step.Clamp(p.ArenaW, p.ArenaH);
+                // Footprint exclusion (spec §6) is the LAST thing applied, so the post-move snapshot (what is
+                // hashed and asserted) never has a living unit strictly inside a living structure's disc.
+                step  = ClampOutOfStructures(step, sPos, sRadius, sAlive);
+                next[i] = step;
             }
             (pos, next) = (next, pos);
 
@@ -122,31 +183,75 @@ public static class BattleSim
             // pendingDamage against the tick-start HP snapshot now; ranged spawns a homing projectile.
             // Iterate ascending SlotIndex.
             Array.Clear(pending);
+            Array.Clear(sPending);
             for (int i = 0; i < n; i++) killer[i] = -1;
+
+            // Unit attacks: the target may be a unit or a structure (the handle encodes which). Range to a
+            // structure is measured to its Radius edge (effRange = Range + Radius), matching the move stop.
             for (int i = 0; i < n; i++)
             {
                 if (!alive[i] || cooldown[i] > 0) continue;
                 int t = targetSlot[i];
-                if (t < 0 || !alive[t]) continue;
-                if (!WithinRadius(pos[t], pos[i], stats[i].Range)) continue;
+                if (t < 0) continue;
+                bool tgtStruct = t >= n;
+                int  ti        = tgtStruct ? t - n : t;
+                if (tgtStruct ? !sAlive[ti] : !alive[ti]) continue;
+                Vec2 tgtPos = tgtStruct ? sPos[ti] : pos[ti];
+                Fx   reach  = tgtStruct ? stats[i].Range + sRadius[ti] : stats[i].Range;   // hoisted
+                if (!WithinRadius(tgtPos, pos[i], reach)) continue;
 
                 if (stats[i].Attack == AttackKind.Melee)
                 {
                     long dmg = stats[i].Atk;
-                    pending[t] += dmg;
-                    if (dmg > 0 && killer[t] < 0) killer[t] = i;      // lowest-slot hitter of the lethal tick
+                    if (tgtStruct)
+                    {
+                        sPending[ti] += dmg;                             // structures carry no kill credit
+                    }
+                    else
+                    {
+                        pending[ti] += dmg;
+                        if (dmg > 0 && killer[ti] < 0) killer[ti] = i;   // lowest-slot hitter of the lethal tick
+                    }
                 }
                 else // AttackKind.Projectile — arrival tick = ceil(distance / projectileSpeed / dt), §8.
                 {
                     // dt = 1/TickHz ⇒ ticks-to-arrive = ceil((distance / projectileSpeed) · TickHz), all fixed point.
                     var ps = stats[i].ProjectileSpeed;
                     int fly = ps.Raw <= 0
-                        ? 0                                   // degenerate 0-speed projectile ⇒ land now (never in valid input; avoids /0)
-                        : CeilToInt(Fx.Sqrt((pos[t] - pos[i]).LenSq) / ps * Fx.FromInt(p.TickHz));
+                        ? 0                                              // degenerate 0-speed ⇒ land now (avoids /0)
+                        : CeilToInt(Fx.Sqrt((tgtPos - pos[i]).LenSq) / ps * Fx.FromInt(p.TickHz));
                     int arrivalTick = tick + fly;                        // hoisted — JIT-SHAPE GUARD (ctor arg)
-                    projectiles.Add(new Projectile(i, t, stats[i].Atk, arrivalTick));
+                    projectiles.Add(new Projectile(i, ti, stats[i].Atk, arrivalTick, false, tgtStruct));
                 }
-                cooldown[i] = stats[i].CooldownTicks;                 // reset on fire (spec §8)
+                cooldown[i] = stats[i].CooldownTicks;                    // reset on fire (spec §8)
+            }
+
+            // Armed-tower attacks (spec §5/§8): a structure with a Weapon fires at its nearest enemy UNIT on
+            // its own cooldown (range from the tower centre). A structure-dealt lethal blow is NOT credited —
+            // the §10 StructureFate has no kill count.
+            for (int s = 0; s < m; s++)
+            {
+                UnitStats? wq = sWeapon[s];
+                if (!sAlive[s] || wq is null || sCooldown[s] > 0) continue;
+                UnitStats w = wq;
+                int t = sTarget[s];
+                if (t < 0 || !alive[t]) continue;
+                if (!WithinRadius(pos[t], sPos[s], w.Range)) continue;
+
+                if (w.Attack == AttackKind.Melee)
+                {
+                    pending[t] += w.Atk;                                 // contact damage; no kill credit
+                }
+                else
+                {
+                    var ps = w.ProjectileSpeed;
+                    int fly = ps.Raw <= 0
+                        ? 0
+                        : CeilToInt(Fx.Sqrt((pos[t] - sPos[s]).LenSq) / ps * Fx.FromInt(p.TickHz));
+                    int arrivalTick = tick + fly;                        // hoisted — JIT-SHAPE GUARD (ctor arg)
+                    projectiles.Add(new Projectile(s, t, w.Atk, arrivalTick, true, false));
+                }
+                sCooldown[s] = w.CooldownTicks;
             }
 
             // 4 — PROJECTILE RESOLVE (spec §8): on the arrival tick apply damage (point, or AoE within
@@ -158,24 +263,44 @@ public static class BattleSim
                 if (!pr.Active || pr.ArrivalTick != tick) continue;
                 projectiles[q] = pr with { Active = false };
 
-                if (!alive[pr.Target]) continue;                     // orphan ⇒ fizzle (damage lost)
+                // Orphan ⇒ fizzle: the target (unit or structure) died before arrival.
+                if (pr.TargetStructure ? !sAlive[pr.Target] : !alive[pr.Target]) continue;
 
-                int st = team[pr.Shooter];
-                Fx splash = stats[pr.Shooter].SplashRadius;
+                // Shooter team / splash are read from the shooter's IMMUTABLE stats (unit or structure),
+                // never gated on alive[] — so a dead shooter's (or destroyed tower's) shot still lands.
+                int  st      = pr.ShooterStructure ? sTeam[pr.Shooter]                 : team[pr.Shooter];
+                Fx   splash  = pr.ShooterStructure ? sWeapon[pr.Shooter]!.SplashRadius : stats[pr.Shooter].SplashRadius;
+                bool credits = !pr.ShooterStructure;                 // structures earn no kill credit
+
                 if (!(splash > Fx.Zero))
                 {
-                    pending[pr.Target] += pr.Damage;                 // point damage
-                    if (pr.Damage > 0 && killer[pr.Target] < 0) killer[pr.Target] = pr.Shooter;
+                    if (pr.TargetStructure)
+                    {
+                        sPending[pr.Target] += pr.Damage;            // point damage to a structure
+                    }
+                    else
+                    {
+                        pending[pr.Target] += pr.Damage;             // point damage to a unit
+                        if (credits && pr.Damage > 0 && killer[pr.Target] < 0) killer[pr.Target] = pr.Shooter;
+                    }
                 }
                 else
                 {
-                    Vec2 center = pos[pr.Target];                    // homing lands on the target
-                    for (int e = 0; e < n; e++)                      // ascending SlotIndex
+                    // AoE (spec §8): homing lands on the target; damage all enemies of the SHOOTER within
+                    // SplashRadius — enemy UNITS then enemy STRUCTURES, each ascending SlotIndex.
+                    Vec2 center = pr.TargetStructure ? sPos[pr.Target] : pos[pr.Target];
+                    for (int e = 0; e < n; e++)
                     {
-                        if (!alive[e] || team[e] == st) continue;    // enemies of the shooter only
+                        if (!alive[e] || team[e] == st) continue;
                         if (!WithinRadius(center, pos[e], splash)) continue;
                         pending[e] += pr.Damage;
-                        if (pr.Damage > 0 && killer[e] < 0) killer[e] = pr.Shooter;
+                        if (credits && pr.Damage > 0 && killer[e] < 0) killer[e] = pr.Shooter;
+                    }
+                    for (int es = 0; es < m; es++)
+                    {
+                        if (!sAlive[es] || sTeam[es] == st) continue;
+                        if (!WithinRadius(center, sPos[es], splash)) continue;
+                        sPending[es] += pr.Damage;
                     }
                 }
             }
@@ -191,20 +316,30 @@ public static class BattleSim
                     if (killer[i] >= 0) kills[killer[i]]++;
                 }
             }
+            // structures take their pending damage against the same tick-start snapshot (sHp written ONLY here,
+            // so it is the snapshot — mirrors units). A destroyed structure frees its footprint next tick.
+            for (int s = 0; s < m; s++)
+            {
+                if (!sAlive[s] || sPending[s] == 0) continue;
+                sHp[s] -= sPending[s];
+                if (sHp[s] <= 0) sAlive[s] = false;
+            }
 
             // cooldowns tick down for the living (even out-of-range units stay "loaded" and fire on arrival).
             for (int i = 0; i < n; i++) if (alive[i]) cooldown[i]--;
+            for (int s = 0; s < m; s++) if (sAlive[s]) sCooldown[s]--;
 
             // cosmetic draws prove stream separation: never touch the hash (gate 4).
             for (int c = 0; c < setup.CosmeticDrawsPerTick; c++) (cosmetic, _) = Pcg32.Next(cosmetic);
 
-            // 6 — END CHECK.
-            int aAlive = 0, bAlive = 0;
-            for (int i = 0; i < n; i++) { if (!alive[i]) continue; if (team[i] == 0) aAlive++; else bAlive++; }
-            if (aAlive == 0 || bAlive == 0) { elapsed = tick + 1; break; }
+            // 6 — END CHECK (spec §11): a team is defeated when its castle is destroyed (even with units still
+            // alive), or — having no castle — when all its units are dead. A destroyed castle ends it NOW.
+            bool aDefeated = Defeated(0, team, alive, sTeam, sAlive, sIsCastle);
+            bool bDefeated = Defeated(1, team, alive, sTeam, sAlive, sIsCastle);
+            if (aDefeated || bDefeated) { elapsed = tick + 1; break; }
         }
 
-        var outcome = DecideOutcome(team, alive, hp, stats, out int survivingTeamB);
+        var outcome = DecideOutcome(team, alive, hp, stats, sTeam, sAlive, sIsCastle, out int survivingTeamB);
         int life = outcome == BattleOutcome.TeamBWin
             ? Math.Min(LifeCap, CeilDiv(survivingTeamB, LifeDivisor))
             : 0;                                                      // win / draw ⇒ 0 (§11; draw is a placeholder)
@@ -216,37 +351,66 @@ public static class BattleSim
             fates.Add(new UnitFate(extSlot[i], alive[i], remainingHp, kills[i]));
         }
 
-        var state  = new SimState(pos, hp, cooldown, targetSlot, alive, sim, elapsed);
-        var result = new BattleResult(outcome, elapsed, fates.MoveToImmutable(), life,
-                                      Hash(pos, hp, cooldown, targetSlot, alive, sim, elapsed));
+        var sFates = ImmutableArray.CreateBuilder<StructureFate>(m);
+        for (int s = 0; s < m; s++)
+        {
+            long remainingHp = sAlive[s] ? sHp[s] : Math.Max(0, sHp[s]);  // hoisted — JIT-SHAPE GUARD (ctor arg)
+            sFates.Add(new StructureFate(sExtSlot[s], sAlive[s], remainingHp));
+        }
+
+        var state  = new SimState(pos, hp, cooldown, targetSlot, alive, sPos, sHp, sRadius, sAlive, sim, elapsed);
+        var result = new BattleResult(outcome, elapsed, fates.MoveToImmutable(), sFates.MoveToImmutable(), life,
+                                      Hash(pos, hp, cooldown, targetSlot, alive, sHp, sAlive, sim, elapsed));
         return (result, state);
     }
 
-    /// <summary>Win = all enemy units dead (§11; the no-castle case, until Slice 3 adds structures). Timeout ⇒ higher surviving HP fraction, else Draw.</summary>
-    private static BattleOutcome DecideOutcome(int[] team, bool[] alive, long[] hp, UnitStats[] stats, out int survivingTeamB)
+    /// <summary>
+    /// Outcome (spec §11). A team is <see cref="Defeated"/> when its castle is destroyed, or — with no castle
+    /// — all its units are dead. Both defeated ⇒ Draw; exactly one ⇒ the other wins. Timeout with neither
+    /// defeated ⇒ the greater surviving UNIT-HP fraction (structures do not count toward the fraction in v1),
+    /// else Draw. <paramref name="survivingTeamB"/> = surviving enemy UNIT count for <c>PlayerLifeDamage</c>.
+    /// </summary>
+    private static BattleOutcome DecideOutcome(
+        int[] team, bool[] alive, long[] hp, UnitStats[] stats,
+        int[] sTeam, bool[] sAlive, bool[] sIsCastle, out int survivingTeamB)
     {
-        int aAlive = 0, bAlive = 0;
         long aHp = 0, bHp = 0, aMax = 0, bMax = 0;
+        int bAliveUnits = 0;
         for (int i = 0; i < team.Length; i++)
         {
-            if (team[i] == 0) { aMax += stats[i].MaxHp; if (alive[i]) { aAlive++; aHp += hp[i]; } }
-            else              { bMax += stats[i].MaxHp; if (alive[i]) { bAlive++; bHp += hp[i]; } }
+            if (team[i] == 0) { aMax += stats[i].MaxHp; if (alive[i]) aHp += hp[i]; }
+            else              { bMax += stats[i].MaxHp; if (alive[i]) { bHp += hp[i]; bAliveUnits++; } }
         }
-        survivingTeamB = bAlive;
+        survivingTeamB = bAliveUnits;
 
-        if (bAlive == 0 && aAlive > 0) return BattleOutcome.TeamAWin;
-        if (aAlive == 0 && bAlive > 0) return BattleOutcome.TeamBWin;
-        if (aAlive == 0 && bAlive == 0) return BattleOutcome.Draw;
+        bool aDef = Defeated(0, team, alive, sTeam, sAlive, sIsCastle);
+        bool bDef = Defeated(1, team, alive, sTeam, sAlive, sIsCastle);
+        if (aDef && bDef) return BattleOutcome.Draw;
+        if (bDef)         return BattleOutcome.TeamAWin;
+        if (aDef)         return BattleOutcome.TeamBWin;
 
-        // Timeout with both sides alive: decide by greater surviving HP fraction. Compare aHp/aMax vs
-        // bHp/bMax by cross-multiplication in Int128 — no float, fully deterministic. Both aMax and bMax are
-        // > 0 here (a side with a living unit has MaxHp > 0), so the cross-multiply is exact. HP sums are
-        // long; Int128 keeps the products from overflowing even for roguelike-scale HP.
+        // Timeout, neither defeated: greater surviving UNIT-HP fraction. Compare aHp/aMax vs bHp/bMax by
+        // cross-multiplication in Int128 — no float, fully deterministic, overflow-safe for roguelike HP.
+        // A side with no units has that denominator 0; if both are 0 (castles only) the cross is 0 == 0 ⇒ Draw.
         Int128 aCross = (Int128)aHp * bMax;
         Int128 bCross = (Int128)bHp * aMax;
         if (aCross > bCross) return BattleOutcome.TeamAWin;
         if (bCross > aCross) return BattleOutcome.TeamBWin;
         return BattleOutcome.Draw;
+    }
+
+    /// <summary>A team is defeated (spec §11): if it HAS at least one castle, when every one of its castles is
+    /// destroyed (even with units still alive); otherwise when all of its units are dead.</summary>
+    private static bool Defeated(int teamId, int[] team, bool[] alive, int[] sTeam, bool[] sAlive, bool[] sIsCastle)
+    {
+        bool hasCastle = false, castleAlive = false;
+        for (int s = 0; s < sTeam.Length; s++)
+            if (sTeam[s] == teamId && sIsCastle[s]) { hasCastle = true; if (sAlive[s]) castleAlive = true; }
+        if (hasCastle) return !castleAlive;
+
+        for (int i = 0; i < team.Length; i++)
+            if (team[i] == teamId && alive[i]) return false;     // a living unit ⇒ not defeated
+        return true;                                             // no castle and no living units ⇒ defeated
     }
 
     private static int CeilDiv(int a, int b) => (a + b - 1) / b;
@@ -258,17 +422,83 @@ public static class BattleSim
         return (int)(v.Raw % Fx.Scale == 0 ? floor : floor + 1);
     }
 
-    private static int NearestEnemy(int i, Vec2[] pos, int[] team, bool[] alive)
+    /// <summary>Nearest living enemy UNIT to an origin point/team, by raw squared distance; ascending
+    /// SlotIndex breaks ties (lower index wins). Used for armed-tower targeting (towers attack units).</summary>
+    private static int NearestEnemyUnit(Vec2 from, int fromTeam, Vec2[] pos, int[] team, bool[] alive)
     {
         int best = -1;
-        long bestD = long.MaxValue;                   // compare raw squared distances (fixed point, exact)
+        long bestD = long.MaxValue;
         for (int k = 0; k < pos.Length; k++)          // ascending SlotIndex; lower index wins ties
         {
-            if (!alive[k] || team[k] == team[i]) continue;
-            long d = (pos[k] - pos[i]).LenSq.Raw;
+            if (!alive[k] || team[k] == fromTeam) continue;
+            long d = (pos[k] - from).LenSq.Raw;
             if (d < bestD) { bestD = d; best = k; }
         }
         return best;
+    }
+
+    /// <summary>Nearest living enemy to a unit among UNITS and STRUCTURES, by centre squared distance
+    /// (spec §7). Units are scanned first with a strict <c>&lt;</c>, so at an exact tie a unit beats a
+    /// structure and a lower SlotIndex beats a higher one. Returns an encoded handle: <c>[0,n)</c> = unit
+    /// slot, <c>[n, n+m)</c> = structure <c>(handle − n)</c>, <c>−1</c> = no enemy. (With no structures this
+    /// is byte-for-byte the old unit-only nearest, so pre-Slice-3 behaviour/hashes are unchanged.)</summary>
+    private static int NearestTarget(Vec2 from, int fromTeam, Vec2[] pos, int[] team, bool[] alive,
+                                     Vec2[] sPos, int[] sTeam, bool[] sAlive, int n)
+    {
+        int best = -1;
+        long bestD = long.MaxValue;
+        for (int k = 0; k < n; k++)                   // units first (ascending SlotIndex)
+        {
+            if (!alive[k] || team[k] == fromTeam) continue;
+            long d = (pos[k] - from).LenSq.Raw;
+            if (d < bestD) { bestD = d; best = k; }
+        }
+        for (int s = 0; s < sPos.Length; s++)         // then structures (ascending SlotIndex)
+        {
+            if (!sAlive[s] || sTeam[s] == fromTeam) continue;
+            long d = (sPos[s] - from).LenSq.Raw;
+            if (d < bestD) { bestD = d; best = n + s; }
+        }
+        return best;
+    }
+
+    /// <summary>A unit's current target handle is stale (needs a re-pick) when it is unset, or the referenced
+    /// unit/structure is dead or now on the same team.</summary>
+    private static bool TargetStale(int t, int myTeam, int n, bool[] alive, int[] team, bool[] sAlive, int[] sTeam)
+    {
+        if (t < 0) return true;
+        if (t < n) return !alive[t] || team[t] == myTeam;
+        int s = t - n;
+        return !sAlive[s] || sTeam[s] == myTeam;
+    }
+
+    /// <summary>Push a point out of every LIVING structure footprint (a disc of Radius), iterating ascending
+    /// SlotIndex (spec §6 "clamp out of structure footprints"; no pathfinding). A point strictly inside a
+    /// disc is projected onto the circle boundary; a coincident point is pushed +X by Radius (deterministic).
+    /// Fixed-point truncation can leave the result a hair inside, so footprint assertions allow a small
+    /// tolerance. Dead structures free their footprint (skipped here).</summary>
+    private static Vec2 ClampOutOfStructures(Vec2 pt, Vec2[] sPos, Fx[] sRadius, bool[] sAlive)
+    {
+        for (int s = 0; s < sPos.Length; s++)
+        {
+            if (!sAlive[s]) continue;
+            Fx r = sRadius[s];
+            if (!(r > Fx.Zero)) continue;
+            Vec2 d      = pt - sPos[s];
+            long distSq = d.LenSq.Raw;
+            long rSq    = (r * r).Raw;
+            if (distSq >= rSq) continue;                 // outside or exactly on the boundary ⇒ leave
+            if (distSq <= 0)
+            {
+                Fx pushedX = sPos[s].X + r;              // coincident centre: deterministic +X push (hoisted)
+                pt = new Vec2(pushedX, sPos[s].Y);
+            }
+            else
+            {
+                pt = sPos[s].StepToward(pt, r);          // project onto the circle boundary
+            }
+        }
+        return pt;
     }
 
     /// <summary>Inclusive squared-distance radius test (the one predicate behind firing-range and AoE): a point exactly at <paramref name="r"/> is IN.</summary>
@@ -291,14 +521,18 @@ public static class BattleSim
 
     /// <summary>
     /// Canonical state hash (spec §3): per unit in ascending SlotIndex — <c>x.Bits, y.Bits, hp, cooldown,
-    /// targetSlot, alive</c>; then <c>sim.State, sim.Stream, tick</c>. Explicit LITTLE-ENDIAN (never
-    /// <c>BitConverter</c>), no map iteration. Team is NOT hashed (spec omits it; it is an immutable input,
-    /// reflected in targeting/positions). Slice 3 appends structures to this layout.
+    /// targetSlot, alive</c>; then per structure in ascending SlotIndex — <c>hp, alive</c>; then
+    /// <c>sim.State, sim.Stream, tick</c>. Explicit LITTLE-ENDIAN (never <c>BitConverter</c>), no map
+    /// iteration. Team / radius / isCastle / cooldown are NOT hashed (immutable inputs, or internal
+    /// deterministic state). <b>With zero structures the structure block is empty, so a unit-only hash is
+    /// byte-identical to the pre-Slice-3 layout</b> — the Slice-1/2 goldens do not move.
     /// </summary>
-    internal static string Hash(Vec2[] pos, long[] hp, int[] cooldown, int[] targetSlot, bool[] alive, RngState sim, int tick)
+    internal static string Hash(Vec2[] pos, long[] hp, int[] cooldown, int[] targetSlot, bool[] alive,
+                                long[] sHp, bool[] sAlive, RngState sim, int tick)
     {
         int n = pos.Length;
-        var buf = new byte[n * (8 + 8 + 8 + 4 + 4 + 1) + 8 + 8 + 4];
+        int m = sHp.Length;
+        var buf = new byte[n * (8 + 8 + 8 + 4 + 4 + 1) + m * (8 + 1) + 8 + 8 + 4];
         int o = 0;
         void W8(long v) { BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(o), v); o += 8; }
         void W4(int v)  { BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(o), v); o += 4; }
@@ -308,19 +542,28 @@ public static class BattleSim
             W8(pos[i].X.Bits); W8(pos[i].Y.Bits); W8(hp[i]); W4(cooldown[i]); W4(targetSlot[i]);
             buf[o++] = (byte)(alive[i] ? 1 : 0);
         }
+        for (int s = 0; s < m; s++)                   // structures: hp, alive (spec §3)
+        {
+            W8(sHp[s]);
+            buf[o++] = (byte)(sAlive[s] ? 1 : 0);
+        }
         W8(unchecked((long)sim.State));
         W8(unchecked((long)sim.Stream));
         W4(tick);
         return Convert.ToHexStringLower(SHA256.HashData(buf));
     }
 
-    /// <summary>Final SoA snapshot (internal; for the no-NaN fuzz + hash tests). Not part of the public contract.</summary>
+    /// <summary>Final SoA snapshot (internal; for the no-NaN/footprint fuzz + hash tests). Not part of the
+    /// public contract. Carries the structure SoA (pos/hp/radius/alive) alongside the unit SoA.</summary>
     internal readonly record struct SimState(
-        Vec2[] Pos, long[] Hp, int[] Cooldown, int[] TargetSlot, bool[] Alive, RngState Sim, int Tick);
+        Vec2[] Pos, long[] Hp, int[] Cooldown, int[] TargetSlot, bool[] Alive,
+        Vec2[] SPos, long[] SHp, Fx[] SRadius, bool[] SAlive, RngState Sim, int Tick);
 
-    /// <summary>An in-flight homing projectile (spec §8). Team/splash are read from the shooter's immutable
-    /// stats at resolve time, so a dead shooter's shot still lands. Not hashed.</summary>
-    private readonly record struct Projectile(int Shooter, int Target, long Damage, int ArrivalTick)
+    /// <summary>An in-flight homing projectile (spec §8). Shooter/Target are SoA indices; the kind flags say
+    /// whether each is a structure. Team/splash are read from the shooter's IMMUTABLE stats at resolve time,
+    /// so a dead shooter's (or destroyed tower's) shot still lands. Not hashed.</summary>
+    private readonly record struct Projectile(
+        int Shooter, int Target, long Damage, int ArrivalTick, bool ShooterStructure, bool TargetStructure)
     {
         public bool Active { get; init; } = true;
     }

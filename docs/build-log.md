@@ -516,3 +516,138 @@ it to a constructor or method. **Future meta / seam code must follow it.**
 failed, 0 skipped**; **20/20** full-suite runs green with **0 flakes** (parallel, no GC tuning). Gate 6
 proven to fail when the `Team` arg is re-inlined. Standalone repro reproduces on .NET **10.0.15** and
 **10.0.16** (199880/200000, onset iter 120). Local, 2026-12-26, ARM64 macOS / .NET SDK 10.0.404 (host 10.0.15).
+
+---
+
+## Slice 3 — Structures (towers / castle)    (2026-12-26, green & reviewed)
+
+**Summary.** Added structures as a second SoA (spec §5): static, space-occupying (a Radius disc), targetable
+and damageable; armed towers (`Weapon != null`) attack enemy units; a destroyed `IsCastle` castle ends the
+battle (§11); units clamp out of footprints (§6); AoE splash now also sweeps enemy structures; and the result
+carries `StructureFate`s. The canonical hash gains a per-structure `{hp, alive}` block appended after the
+per-unit block — **empty when there are no structures, so the Slice-1/2 melee/projectile goldens are
+byte-for-byte unchanged**. One new structure-bearing golden is pinned. 68 tests (up from 56); all 6
+determinism gates + the invariant fuzz green.
+
+**Files added / changed.**
+- library (`src/Autobattler.Battle/`):
+  - `Types.cs` — new `StructureSpec(int SlotIndex, int Team, Vec2 Pos, Fx Radius, long MaxHp, bool IsCastle,
+    UnitStats? Weapon)` and `StructureFate(int SlotIndex, bool Survived, long RemainingHp)`; `BattleSetup`
+    gains `ImmutableArray<StructureSpec> Structures` (positioned per §10, between `Units` and `Params`;
+    the `CosmeticDrawsPerTick` test knob stays the trailing optional); `BattleResult` gains
+    `ImmutableArray<StructureFate> StructureFates` (after `UnitFates`).
+  - `BattleSim.cs` — structure SoA load (sorted ascending `SlotIndex`); unit targeting now spans units AND
+    structures via an encoded handle (`[0,n)`=unit, `[n,n+m)`=structure, `-1`=none); armed-tower retarget +
+    attack phases; structure-aware move (advance to `Range+Radius`) + a final **footprint clamp**; projectile
+    subsystem extended for structure targets/shooters and AoE-vs-structures; structure death phase + tower
+    cooldowns; castle-aware end-check + `DecideOutcome`; the canonical `Hash` and internal `SimState`/
+    `Projectile` extended. New helpers: `NearestTarget`, `NearestEnemyUnit`, `TargetStale`,
+    `ClampOutOfStructures`, `Defeated`. (`NearestEnemy` was replaced by the two new nearest helpers.)
+- cli (`src/Autobattler.Battle.Cli/`): `Scenarios.cs` — `MakeSetup` now builds **one inert castle per team**
+  (exact integer `Fx`, hoisted ctor args), so structures flow through EVERY determinism gate incl. the
+  fresh-process gate and the single-threaded independent-build Gate 6.
+- tests (`tests/Autobattler.Battle.Tests/`): `StructureTests.cs` (new, 8 behavioral tests); `GoldenHashTests`
+  (+`CastleFall` golden + `S` helper; the two melee factories now pass an empty structure array);
+  `HashTests` (new `{sHp, sAlive}` cases + the structure-block-is-appended case; `Hash`/`H` signature
+  extended); `InvariantFuzzTests` (0–3 random structures per setup — castles / towers / inert, armed or not);
+  `CombatTests`/`ProjectileTests` `Setup` helpers pass `ImmutableArray<StructureSpec>.Empty`.
+- other: none (spec/plan/CI unchanged; `docs/battlesim-summoning-spec.md` already present, untouched — it is
+  Slice 6).
+
+**Types & public API added / changed.** As above. `BattleSetup`/`BattleResult` grew one field each (spec §10
+shape); `StructureSpec`/`StructureFate` are new. Internal: `BattleSim.Hash(..., long[] sHp, bool[] sAlive,
+...)`, `SimState` gains `SPos/SHp/SRadius/SAlive`, `Projectile` gains `ShooterStructure/TargetStructure`
+(both default false ⇒ the unit→unit path is unchanged). `StructureSpec.Weapon`'s `SpawnSpec` sibling is
+deliberately NOT added — mid-battle spawning is Slice 6 (now decided IN; `docs/battlesim-summoning-spec.md`).
+
+**Tests added.** (68 total pass, up from 56.)
+- `StructureTests.DestroyTower_ReportsStructureFate` — melee atk 50/cd 5 at effRange 3 destroys a hp-100 tower
+  on tick 5 (50+50); a far untouched tower reports **RemainingHp 777** (exact MaxHp). A far harmless B unit
+  keeps team B undefeated so the tower's death doesn't end it.
+- `StructureTests.ArmedTower_KillsUnit_OnComputedArrivalTick` — tower ranged weapon (projSpeed 100) fires
+  tick 0 at dist 12 ⇒ fly = ceil(12/100/0.05)=**3**: `Scenario(3)` → unit alive, 3 ticks; `Scenario(6)` →
+  **TeamBWin, unit dies tick 3 ⇒ 4 ticks, RemainingHp 0**. (A castle keeps B undefeated for lack of units.)
+- `StructureTests.CastleDestroyed_IsImmediateLoss_EvenWithUnitsAlive` — B levels A's hp-100 castle tick 0 ⇒
+  **TeamBWin, 1 tick, PlayerLifeDamage 1**, castle `Survived false`/hp 0, **A's far unit still alive** (proves
+  castle-loss, not unit-wipe, ended it).
+- `StructureTests.CastleStands_UnitsWiped_BattleContinuesPastWipe` — A's only unit dies tick 0 but its far
+  huge-HP castle stands ⇒ battle runs to the cap (**TicksElapsed == MaxTicks 5**), castle survived, unit dead
+  (proves unit-wipe alone doesn't end a battle while a castle stands).
+- `StructureTests.Footprint_UnitIsClampedOutOfStructureDisc` — a unit starting at dist 2 inside a radius-5 disc
+  ends at `dist >= radius − 1e-2` (axis-aligned, so exact up to fixed-point truncation; read via
+  `ResolveWithState`).
+- `StructureTests.NearestTarget_UnitAttacksNearerStructure` — a unit targets the nearer enemy wall over a far
+  enemy unit: atk 20 on ticks 0,5,10 ⇒ wall **RemainingHp 940**; the far unit is untouched (100).
+- `StructureTests.Aoe_HitsEnemyStructure_SparesFriendlyStructure` — splash (r 5, homing on the nearest enemy
+  unit) lands tick 2 and kills the target unit AND an enemy wall at dist 2; a friendly structure at dist 2 is
+  spared by team. **TeamAWin, 3 ticks.**
+- `StructureTests.StructureFates_AreReported_AscendingSlotIndex` — structures-only battle, input slots {2,0,1}
+  ⇒ fates in ascending `SlotIndex` {0,1,2} with exact MaxHp {100,200,300}, all survived.
+- `HashTests` — new `StructureHpChange`/`StructureAliveChange` flip the hash; `StructureBlock_IsAppended_
+  EmptyDiffersFromNonEmpty` proves the m=0 block is empty.
+- `InvariantFuzzTests` — the corpus now mixes 0–3 structures (castles/towers/inert, armed or not) per setup;
+  still asserts terminates / no-NaN / well-formed hash / same-setup reproducible.
+
+**Determinism & hashes.** All 6 gates + the invariant fuzz green; the determinism-gate filter ran **5/5**
+green locally. CLI fresh-process spot-check: seed 7 → identical twice, seed 8 differs. **Hash byte-layout
+changed**: after the per-unit block, per structure in ascending `SlotIndex` — `hp` i64 LE, `alive` u8 — then
+`sim.State, sim.Stream, tick`. **The two melee goldens are UNCHANGED** (verified):
+`OneVsOne ba41…59e0`, `MutualKill 3a7b…1d55` — those scenarios have no structures, so the appended block
+contributes zero bytes. **New golden pinned** (justification: Slice 3 introduces the per-structure block, so
+this is a NEW baseline, not a re-pin of a prior value):
+- castle-fall (TeamBWin, A's castle destroyed tick 0): `cc43ff17f9ff650ba3831c2cee654c6e379b66add772ce013cb982e994e710e9`
+
+The Pcg32 KAT is unchanged. All three goldens still include the placeholder movement jitter and **re-pin in
+Slice 4** when it is removed (that will move CastleFall too).
+
+**Decisions & deviations.**
+- **Two SoAs, not a merged one** (spec §5 is explicit): structures keep their own `SlotIndex` space and a
+  reduced hash block (`hp, alive` only). `radius`/`team`/`isCastle` and the internal `sCooldown`/`sTarget`
+  are NOT hashed (immutable inputs, or deterministic internal state recomputed each run).
+- **Target-handle encoding:** a unit's `targetSlot` is `[0,n)`=unit, `[n,n+m)`=structure, `-1`=none. It is a
+  deterministic hashed int; it never reaches the structure range in a no-structure battle, so those hashes
+  are unaffected.
+- **Nearest target across units + structures** by **centre squared distance** (raw `LenSq`, the existing
+  metric — so unit-vs-unit ordering is byte-identical to before). Cross-kind tiebreak (spec-silent): **units
+  before structures**, then ascending `SlotIndex` (units are scanned first with a strict `<`).
+- **Structure range geometry (edge):** a unit interacts with a structure at `effRange = unit.Range + Radius`
+  against the centre — both the move stop and the in-range/attack test — so a melee unit can reach a castle
+  whose radius exceeds its range. Projectile distance/arrival and splash centre use the structure **centre**.
+- **Armed towers target the nearest enemy UNIT** (not enemy structures) in v1. **Structure kills are not
+  credited** (the §10 `StructureFate` has no kill count), so a tower-dealt lethal blow leaves `killer = -1`.
+- **AoE sweeps enemy UNITS then enemy STRUCTURES** (each ascending `SlotIndex`); structures are tested at
+  their centre against the splash radius (simple; edge-distance splash deferred).
+- **Outcome (spec §11):** a `Defeated(team)` predicate — castle destroyed (even with units alive), else (no
+  castle) all units dead — drives both the per-tick end-check and `DecideOutcome`. For a **no-structure**
+  battle this is byte-for-byte the old `aAlive==0 || bAlive==0` logic, so Slice-1/2 outcomes are unchanged.
+  **Timeout HP-fraction and `PlayerLifeDamage` count UNITS only** (structures excluded) in v1 — flagged.
+- **Footprint clamp (§6)** is a single-pass projection onto the nearest circle boundary, applied LAST in the
+  move phase; **no pathfinding** (spec §6). A coincident centre is pushed +X by `Radius`.
+- **`MakeSetup` gains one castle per team** so structures ride through all gates; this changes the
+  (unpinned) gate hashes and makes the CLI/gate battles run full-length — expected, not a regression.
+- **Followed the JIT-SHAPE GUARD** (Fx-v2 entry): every arithmetic ctor/method arg in the hot loops is a
+  hoisted local (`effRange`, `reach`, `arrivalTick`, `pushedX`, structure `remainingHp`).
+
+**Gotchas.**
+- The no-structure hashes are identical ONLY because the appended structure block is empty at `m=0`
+  (`HashTests.StructureBlock_IsAppended_EmptyDiffersFromNonEmpty` pins this). Don't reorder the block before
+  the per-unit block or the goldens move.
+- **Footprint projection truncates sub-ULP** in fixed point, so a clamped unit can be a hair inside the
+  radius — footprint assertions use a small tolerance (`1e-2`). **Overlapping footprints are not resolved in
+  one pass** (pushing out of a later structure can re-enter an earlier one), which is why the fuzz does NOT
+  assert the footprint invariant; the dedicated test uses a single, non-overlapping disc.
+- Structures are NOT yet in a spatial grid (that's Slice 5) — all structure queries are O(n·m) / O(m) naive.
+
+**For the next slice (Slice 4 — movement abstraction + Free2D hardening).**
+- Extract `IMovementStrategy` and **remove the placeholder jitter** (combat damage variance becomes the sim-
+  stream consumer). That re-pins **all three** goldens (incl. `CastleFall`) — justify in the PR. The footprint
+  clamp currently lives inline in the move phase; decide whether it sits inside the strategy or stays a
+  post-strategy step applied to the strategy's output.
+- Watch: the **timeout HP-fraction / `PlayerLifeDamage` structure exclusion** is a v1 call worth revisiting if
+  tanky surviving structures should matter. **Slice 5** brings the spatial grid (structures included) + the
+  sudden-death ramp + `UnitCeiling`; **Slice 6** is summoning (`docs/battlesim-summoning-spec.md`), which adds
+  `SpawnSpec` to `UnitStats`/`StructureSpec` and per-summoner hashed state.
+
+**Verified by.** `dotnet build -c Release` clean (0 warnings). `dotnet test -c Release` → **68 passed, 0
+failed, 0 skipped**. Determinism-gate filter **5/5** green. CLI: seed 7 reproducible, seed 8 distinct. Melee
+goldens confirmed unchanged; CastleFall golden pinned. Local, 2026-12-26, ARM64 macOS / .NET SDK 10.0.404.
