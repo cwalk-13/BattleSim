@@ -62,10 +62,16 @@ public static class Scenarios
         structs.Add(new StructureSpec(0, 0, castleA, castleR, castleHp, true, null));
         structs.Add(new StructureSpec(1, 1, castleB, castleR, castleHp, true, null));
 
+        // DamageVariancePct 25 turns the sim stream into the REAL gameplay consumer (Slice 4): every melee
+        // hit here rolls damage in [75%, 125%] from a sim draw, so seed sensitivity (Gate 5) and fuzz
+        // distinctness (Gate 3) now hold because the sim stream genuinely changes the OUTCOME — not just the
+        // removed placeholder jitter. Paired with Gate 4 (cosmetic draws never change the hash), this is what
+        // actually validates the two-stream split. Deterministic per seed, so Gates 1/2/6 stay green.
         var p = new BattleParams(
             TickHz: 20, MaxTicks: ticks, SuddenDeathTick: 600,
             ArenaW: Fx.FromInt(arena), ArenaH: Fx.FromInt(arena), UnitCeiling: 200,
-            Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5);
+            Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5,
+            DamageVariancePct: 25);
 
         return new BattleSetup(seed, "ruleset-v0", builder.MoveToImmutable(), structs.MoveToImmutable(), p, cosmetic);
     }

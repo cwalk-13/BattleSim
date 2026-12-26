@@ -69,10 +69,14 @@ public class InvariantFuzzTests
                 structs.Add(new StructureSpec(si, sTeam, sPos, sRadius, sHp, isCastle, weapon));
             }
 
+            // Exercise the Slice-4 damage-variance sim consumer under the invariants (0..50% ⇒ off a third of
+            // the time, on otherwise), so no-NaN / always-terminates / reproducible all hold with it engaged.
+            int variancePct = Below(ref rng, 51);
             var p = new BattleParams(
                 TickHz: 20, MaxTicks: maxTicks, SuddenDeathTick: 600,
                 ArenaW: Fx.FromDouble(arena), ArenaH: Fx.FromDouble(arena), UnitCeiling: 200,
-                Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5);
+                Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5,
+                DamageVariancePct: variancePct);
 
             var setup = new BattleSetup((ulong)(777 + s), "fuzz", units.MoveToImmutable(), structs.MoveToImmutable(), p);
 

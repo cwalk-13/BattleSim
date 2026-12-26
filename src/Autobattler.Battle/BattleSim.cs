@@ -25,11 +25,6 @@ public static class BattleSim
     private const int LifeCap = 20;
     private const int LifeDivisor = 2;
 
-    // Authored fixed-point constants, converted ONCE here (never via FromDouble inside the tick loop).
-    // JitterMag is the placeholder movement jitter magnitude (±JitterMag on X; removed in Slice 4).
-    private static readonly Fx JitterMag     = Fx.FromDouble(0.001);
-    private static readonly Fx SeparationCap = Fx.FromDouble(0.05);
-
     // ⚠ JIT-SHAPE GUARD — do NOT inline arithmetic into constructor/method arguments in hot loops.
     // A .NET 10 ARM64 optimized-codegen defect clobbers an inline arithmetic argument (observed: `i % 2`
     // stored as -1, all-bits-set) once the enclosing method tiers up to tier-1. It first surfaced in
@@ -115,6 +110,13 @@ public static class BattleSim
         // resolution deterministic. Not hashed (spec §3 hashes units/structures, not in-flight shots).
         var projectiles = new List<Projectile>();
 
+        // Movement is a pluggable strategy (spec §6), selected ONCE from BattleParams.Movement — v1 = Free2D,
+        // with Lane / Side1D as constrained drop-ins. The strategy is RNG-free; the sim stream now feeds
+        // combat damage variance (DamageVariancePct), not movement. Arena bounds are a tick-invariant value.
+        var move    = IMovementStrategy.For(p.Movement);
+        var arena   = new ArenaBounds(p.ArenaW, p.ArenaH);
+        int variance = p.DamageVariancePct;
+
         int elapsed = p.MaxTicks;
         for (int tick = 0; tick < p.MaxTicks; tick++)
         {
@@ -139,43 +141,36 @@ public static class BattleSim
                     sTarget[s] = NearestEnemyUnit(sPos[s], sTeam[s], pos, team, alive);
             }
 
-            // 2 — MOVE (Free2D, deterministic): advance toward target to range, placeholder jitter, capped
-            // separation, clamp to arena. Read the tick-start snapshot, write `next`, then swap (order-independent).
+            // 2 — MOVE (spec §6, deterministic — NO RNG): hand each living unit's resolved target point and
+            // stop distance to the movement strategy, which steers toward it, applies the separation nudge,
+            // and clamps to arena + out of structure footprints. The caller owns target RESOLUTION (the
+            // handle decode + structure geometry); the strategy owns HOW to move. Read the tick-start
+            // snapshot, write `next`, then swap (order-independent). The strategy jitter that was the
+            // placeholder sim-stream consumer in Slices 0–3 is gone — combat damage variance drives the sim
+            // stream now (phase 3), so Free2D's output is a pure function of state.
+            var ctx = new MoveContext(pos, team, alive, sPos, sRadius, sAlive, arena);
             for (int i = 0; i < n; i++)
             {
                 if (!alive[i]) { next[i] = pos[i]; continue; }
                 int t = targetSlot[i];
-                Vec2 step;
-                if (t < 0)
+                Vec2 target;
+                Fx   stopAt;
+                bool hasTarget;
+                if (t < 0)                                       // no enemy: hold position
                 {
-                    step = pos[i];
+                    hasTarget = false; target = pos[i]; stopAt = Fx.Zero;
                 }
                 else if (t < n)                                  // target is a unit: stop at Range
                 {
-                    step = pos[i].AdvanceToRange(pos[t], stats[i].Speed, stats[i].Range);
+                    hasTarget = true; target = pos[t]; stopAt = stats[i].Range;
                 }
                 else                                             // target is a structure: stop at Range + Radius
                 {
                     int ts = t - n;
                     Fx effRange = stats[i].Range + sRadius[ts];  // hoisted — JIT-SHAPE GUARD
-                    step = pos[i].AdvanceToRange(sPos[ts], stats[i].Speed, effRange);
+                    hasTarget = true; target = sPos[ts]; stopAt = effRange;
                 }
-
-                // PLACEHOLDER sim-stream consumer (gate 5 seed-sensitivity before combat variance exists).
-                // Slice 1 keeps flat damage, so the jitter is still the sim-stream consumer. REMOVE in Slice 4
-                // when combat damage variance / crit takes over and movement becomes jitter-free.
-                uint j;
-                (sim, j) = Pcg32.NextBelow(sim, 3);
-                int jitterDir  = (int)j % 3 - 1;                 // -1 | 0 | +1 (hoisted — JIT-SHAPE GUARD)
-                Fx  jitterX    = Fx.FromInt(jitterDir) * JitterMag;
-                step += new Vec2(jitterX, Fx.Zero);
-
-                step += Separation(i, pos, team, alive);
-                step  = step.Clamp(p.ArenaW, p.ArenaH);
-                // Footprint exclusion (spec §6) is the LAST thing applied, so the post-move snapshot (what is
-                // hashed and asserted) never has a living unit strictly inside a living structure's disc.
-                step  = ClampOutOfStructures(step, sPos, sRadius, sAlive);
-                next[i] = step;
+                next[i] = move.NextPosition(i, pos[i], target, hasTarget, stats[i].Speed, stopAt, ctx);
             }
             (pos, next) = (next, pos);
 
@@ -200,9 +195,14 @@ public static class BattleSim
                 Fx   reach  = tgtStruct ? stats[i].Range + sRadius[ti] : stats[i].Range;   // hoisted
                 if (!WithinRadius(tgtPos, pos[i], reach)) continue;
 
+                // Ruleset damage variance (spec §8): one sim draw per fired attack when enabled (in this
+                // ascending-SlotIndex order), else flat damage and NO draw. Rolled once here so melee and
+                // projectile share it, and a ranged shot carries its rolled damage from fire time (§8 / Slice 2).
+                long dmg;
+                (sim, dmg) = RollDamage(sim, stats[i].Atk, variance);
+
                 if (stats[i].Attack == AttackKind.Melee)
                 {
-                    long dmg = stats[i].Atk;
                     if (tgtStruct)
                     {
                         sPending[ti] += dmg;                             // structures carry no kill credit
@@ -221,7 +221,7 @@ public static class BattleSim
                         ? 0                                              // degenerate 0-speed ⇒ land now (avoids /0)
                         : CeilToInt(Fx.Sqrt((tgtPos - pos[i]).LenSq) / ps * Fx.FromInt(p.TickHz));
                     int arrivalTick = tick + fly;                        // hoisted — JIT-SHAPE GUARD (ctor arg)
-                    projectiles.Add(new Projectile(i, ti, stats[i].Atk, arrivalTick, false, tgtStruct));
+                    projectiles.Add(new Projectile(i, ti, dmg, arrivalTick, false, tgtStruct));
                 }
                 cooldown[i] = stats[i].CooldownTicks;                    // reset on fire (spec §8)
             }
@@ -238,9 +238,12 @@ public static class BattleSim
                 if (t < 0 || !alive[t]) continue;
                 if (!WithinRadius(pos[t], sPos[s], w.Range)) continue;
 
+                long twDmg;
+                (sim, twDmg) = RollDamage(sim, w.Atk, variance);         // variance applies to tower fire too
+
                 if (w.Attack == AttackKind.Melee)
                 {
-                    pending[t] += w.Atk;                                 // contact damage; no kill credit
+                    pending[t] += twDmg;                                 // contact damage; no kill credit
                 }
                 else
                 {
@@ -249,7 +252,7 @@ public static class BattleSim
                         ? 0
                         : CeilToInt(Fx.Sqrt((pos[t] - sPos[s]).LenSq) / ps * Fx.FromInt(p.TickHz));
                     int arrivalTick = tick + fly;                        // hoisted — JIT-SHAPE GUARD (ctor arg)
-                    projectiles.Add(new Projectile(s, t, w.Atk, arrivalTick, true, false));
+                    projectiles.Add(new Projectile(s, t, twDmg, arrivalTick, true, false));
                 }
                 sCooldown[s] = w.CooldownTicks;
             }
@@ -472,51 +475,28 @@ public static class BattleSim
         return !sAlive[s] || sTeam[s] == myTeam;
     }
 
-    /// <summary>Push a point out of every LIVING structure footprint (a disc of Radius), iterating ascending
-    /// SlotIndex (spec §6 "clamp out of structure footprints"; no pathfinding). A point strictly inside a
-    /// disc is projected onto the circle boundary; a coincident point is pushed +X by Radius (deterministic).
-    /// Fixed-point truncation can leave the result a hair inside, so footprint assertions allow a small
-    /// tolerance. Dead structures free their footprint (skipped here).</summary>
-    private static Vec2 ClampOutOfStructures(Vec2 pt, Vec2[] sPos, Fx[] sRadius, bool[] sAlive)
-    {
-        for (int s = 0; s < sPos.Length; s++)
-        {
-            if (!sAlive[s]) continue;
-            Fx r = sRadius[s];
-            if (!(r > Fx.Zero)) continue;
-            Vec2 d      = pt - sPos[s];
-            long distSq = d.LenSq.Raw;
-            long rSq    = (r * r).Raw;
-            if (distSq >= rSq) continue;                 // outside or exactly on the boundary ⇒ leave
-            if (distSq <= 0)
-            {
-                Fx pushedX = sPos[s].X + r;              // coincident centre: deterministic +X push (hoisted)
-                pt = new Vec2(pushedX, sPos[s].Y);
-            }
-            else
-            {
-                pt = sPos[s].StepToward(pt, r);          // project onto the circle boundary
-            }
-        }
-        return pt;
-    }
-
     /// <summary>Inclusive squared-distance radius test (the one predicate behind firing-range and AoE): a point exactly at <paramref name="r"/> is IN.</summary>
     internal static bool WithinRadius(Vec2 center, Vec2 p, Fx r) => (p - center).LenSq <= r * r;
 
-    private static Vec2 Separation(int i, Vec2[] pos, int[] team, bool[] alive)
+    /// <summary>
+    /// Ruleset damage variance (spec §8: "± sim-stream variance … if the ruleset defines it"). The genuine
+    /// <c>sim</c>-stream combat consumer (Slice 4), replacing Slices 0–3's placeholder movement jitter.
+    /// <b>Off (<paramref name="pct"/> ≤ 0) returns <paramref name="atk"/> unchanged and draws NOTHING</b> —
+    /// so a no-variance ruleset is byte-identical to flat damage and consumes zero sim entropy (proven by
+    /// <c>VarianceTests.VarianceOff_DrawsNothingFromSimStream</c>). When on, ONE draw scales damage by a
+    /// factor in <c>[100 − pct, 100 + pct] / 100</c> (floored at 0; integer, truncating, formed in
+    /// <see cref="Int128"/> so roguelike-scale <c>atk</c> never overflows). Called in the attack phase's
+    /// ascending-SlotIndex order, so the draw sequence — and thus the hash — is deterministic.
+    /// </summary>
+    private static (RngState Sim, long Damage) RollDamage(RngState sim, long atk, int pct)
     {
-        var push   = new Vec2(Fx.Zero, Fx.Zero);
-        var origin = new Vec2(Fx.Zero, Fx.Zero);
-        for (int k = 0; k < pos.Length; k++)
-        {
-            if (k == i || !alive[k] || team[k] != team[i]) continue;   // dead units free their space
-            var d = pos[i] - pos[k];
-            long lenSq = d.LenSq.Raw;                                   // 0 < lenSq < 1.0  (raw: 0 < lenSq < Scale)
-            if (lenSq < Fx.Scale && lenSq > 0)
-                push += d.StepToward(origin, SeparationCap) * Fx.FromInt(-1);
-        }
-        return push;
+        if (pct <= 0) return (sim, atk);                     // OFF ⇒ flat, no draw
+        uint span = (uint)(2 * pct + 1);                     // r ∈ [0, 2·pct]           (hoisted)
+        (sim, uint r) = Pcg32.NextBelow(sim, span);
+        int factor = 100 - pct + (int)r;                     // ∈ [100 − pct, 100 + pct] (hoisted)
+        if (factor < 0) factor = 0;                          // never negative (no "healing" from variance)
+        long scaled = (long)((Int128)atk * factor / 100);
+        return (sim, scaled);
     }
 
     /// <summary>

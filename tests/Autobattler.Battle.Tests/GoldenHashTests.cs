@@ -8,8 +8,9 @@ namespace Autobattler.Battle.Tests;
 /// scenarios is pinned in-repo. Hash STABILITY must always hold; the pinned VALUES change only when a
 /// slice legitimately changes battle results, and only re-pinned deliberately with a one-line justification.
 /// <para>
-/// Re-pinned in the fixed-point Fx v2 slice (see below). These values still include the placeholder
-/// movement jitter's contribution; they will be re-pinned again in Slice 4 when the jitter is removed.
+/// Re-pinned in Slice 4 (jitter removal). The placeholder movement jitter is gone, so these are now a
+/// pure function of stats (variance stays OFF here, so there is not even a sim draw) — see the constants
+/// below for the one-line justification.
 /// </para>
 /// </summary>
 public class GoldenHashTests
@@ -49,18 +50,18 @@ public class GoldenHashTests
             S(0, 0, 50, 50, 3, 100, castle: true)),        // A's castle (destroyed tick 0)
         P(10));
 
-    // Re-pinned 2026-12-26 (fixed-point Fx v2). Justification — Fx moved from double to a long fixed-point
-    // raw (Scale 2^16), so every position's hashed Bits changed representation. This is a REPRESENTATION
-    // change, not a behavior change: both scenarios' observable outcomes are byte-identical to Slice 1
-    // (OneVsOne → TeamAWin, A at 20 hp, 16 ticks; MutualKill → Draw, both die tick 0 — asserted in
-    // CombatTests). Prior Slice-1 values were bb3a…991fc / de64…a17a.
-    private const string OneVsOneGolden = "ba412ac4c54e853a2493f4286f8ee436bdbb83ad24e50e5257da7d6c189959e0";
-    private const string MutualKillGolden = "3a7bf2bb1ad355557c6f08971cfc37a50ae86dba38467fb6888ff0eee2e51d55";
-
-    // Pinned 2026-12-26 (Slice 3). First structure-bearing golden; justification — Slice 3 introduces the
-    // per-structure hash block, so this is a NEW baseline (no prior value), not a re-pin. The two melee
-    // goldens above are UNCHANGED: those scenarios have no structures, so the appended block is empty.
-    private const string CastleFallGolden = "cc43ff17f9ff650ba3831c2cee654c6e379b66add772ce013cb982e994e710e9";
+    // Re-pinned 2026-12-26 (Slice 4 — jitter removal). Justification — Slice 4 removed the placeholder
+    // movement jitter, so units no longer carry the accumulated ±0.001/tick X perturbation and the sim stream
+    // is no longer advanced by the per-tick jitter draw. This is a DELIBERATE behavior change (the jitter was
+    // never real movement — spec §6 "Free2D has no RNG"), isolated from the IMovementStrategy extraction,
+    // which is itself hash-neutral. The observable OUTCOMES are byte-identical to Slice 3 — OneVsOne →
+    // TeamAWin, A at 20 hp, 16 ticks; MutualKill → Draw, both die tick 0; CastleFall → TeamBWin, A's castle
+    // destroyed tick 0, A's far unit survives — all still asserted in CombatTests / StructureTests. Variance
+    // is OFF (flat) in all three, so they consume zero sim draws. Prior Fx-v2/Slice-3 values were
+    // ba41…59e0 / 3a7b…1d55 / cc43…10e9.
+    private const string OneVsOneGolden   = "13f3260cd779654dd79b6407219115622ee2263a6d83407db8e86f273bee1484";
+    private const string MutualKillGolden = "1d4eff942f8237aa9508c0813dd6e09cd970d5b3a5b8e0179d40278e4068459c";
+    private const string CastleFallGolden = "80dbc741fdc01377c46b0e39b4cc23cb08e2f04bdab40f18b0f099dbbbfdb3e8";
 
     [Fact]
     public void OneVsOne_GoldenHash_Stable() =>
