@@ -67,8 +67,17 @@ the meta game, the roster→battle seam, and rendering are **out of scope** and 
 | `docs/build-log.md` | The running per-slice history — what each completed slice actually changed, decided, and flagged. Read it after the spec + plan to see where the last slice left off; append an entry when a slice lands (see Workflow). |
 | `docs/battlesim-spike-code.md` | The proven skeleton to start Slice 0 from. A clean starting point, not the exact throwaway bytes. |
 | `docs/autobattler-background.md` | The "why" (architecture rationale). Background; not required to build. |
+| `docs/9-kings-reference.md` | The **reproduction target** — what 9 Kings *does*, to measure fidelity against. Not a build spec; see the authority rule below. |
 
 When the spec and another doc disagree, **the spec wins** — then raise the discrepancy rather than guessing.
+
+`docs/9-kings-reference.md` is the **reproduction target, not a build spec.** The specs (`docs/battlesim-spec.md`,
+`docs/battlesim-summoning-spec.md`, the build plan) are authoritative for *what we build*; you measure fidelity
+against the reference, you never build from it. Its **§A divergences are binding** — never reintroduce a 9 Kings
+mechanic listed there (especially in-battle player input), however central it is to the real game. Its **§B items
+are open questions to resolve, not defaults to the game**: where the reference and a spec genuinely conflict on
+something *not* in §A, stop and surface it rather than silently picking either the game or the spec (that's how
+the §11 win-condition issue was caught — see §B.1).
 
 ## Tech stack & conventions
 
