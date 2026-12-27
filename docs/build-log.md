@@ -1089,3 +1089,128 @@ hash byte-layout change.**
 failed, 0 skipped** (the 3 new test files + the extended fuzz/efficiency gates, all 6 determinism gates,
 goldens unchanged), ~8 s. Local, 2026-12-26, ARM64 macOS / .NET 10. **Not committed** — left in the working
 tree for review.
+
+---
+
+## Slice 6 — Mid-battle summoning (summoners + producer structures)    (2026-12-26, green & reviewed)
+
+**Summary.** Shipped mid-battle spawning: a `SpawnSpec` on `UnitStats` / `StructureSpec` makes a unit or
+structure a summoner that appends new units during the battle into a pre-allocated reserve pool (the unit SoA
+is now allocated to `UnitCeiling` when any summoner is present), activating the lowest free `SlotIndex` first.
+A new §4 spawn phase (after death/breach, before the end-check) runs each living summoner on an integer
+cadence; per-summoner `spawnCooldown` / `spawnedSoFar` join the hash. Resolves the main spec's §14 open scope
+decision. No `double` in the sim path, no new RNG draw (cadence is integer), per-tick zero-alloc preserved.
+
+**Files added / changed.**
+- library (`src/Autobattler.Battle/`):
+  - **`Types.cs`** — new `public sealed record SpawnSpec(UnitStats Spawned, int FirstSpawnTick, int
+    IntervalTicks, int CountPerSpawn, int MaxTotal, Vec2 SpawnOffset)`; `UnitStats` and `StructureSpec` each
+    gained a trailing `SpawnSpec? Spawn = null`.
+  - **`BattleSim.cs`** — the reserve pool + spawn phase (the core change). When any loaded unit/structure has
+    `Spawn != null` (`anySummoner`), the unit SoA is sized to `UnitCeiling` (= the target-handle base `n`);
+    slots `[0, initialN)` load from the setup, `[initialN, n)` are canonical-zeroed reserve (`alive=false`,
+    pos `default`, `ReserveStats`, `targetSlot=-1`). New per-unit arrays `spawnCd` / `spawnedSoFar`; new
+    per-structure `sSpawn` / `sSpawnCd` / `sSpawnedSoFar`. A `nextReserve` cursor (= present-region high-water).
+    Local funcs `RunSummoner` (threshold-then-decrement cadence; `MaxTotal<=0` ⇒ uncapped) and `Activate`
+    (lowest-free slot, `SpawnOffset` from a hoisted local, arena-clamp + `Free2D.ClampOutOfStructures`). The
+    spawn phase (gated `if (anySummoner)`) runs units-then-structures by ascending slot, after the cosmetic
+    draw and before the end-check, with a `preSpawn` freeze so a unit spawned this tick can't itself spawn or
+    act this tick. Fates + hash now range over `[0, nextReserve)`.
+  - **`Movement.cs`** — `ClampOutOfStructures` widened `private static` → `internal static` so `Activate`
+    reuses the exact footprint clamp.
+- cli (`src/Autobattler.Battle.Cli/`):
+  - **`CliJson.cs`** — new `SpawnDto` (recursive `Spawned : StatsDto`, cadence ints, `OffsetX/Y`); `StatsDto`
+    and `StructureDto` each gained `SpawnDto? Spawn`, wired through `ToDomain()`.
+  - **`Scenarios.cs`** — new `MakeSummonerSetup(seed, ticks=200)` (defender Capital + producer barracks vs an
+    8-unit wave whose slot-0 is a recursive summoner; ceiling 40) for the summoner Gate 6.
+- tests (`tests/Autobattler.Battle.Tests/`): **`SummoningTests.cs` (new)**; `HashTests.cs` (rewritten for the
+  new signature + spawn-field sensitivity + present-region), `InvariantFuzzTests.cs` (+ recursive-summoner
+  fuzz), `DeterminismGatesTests.cs` (+ summoner Gate 6), `GoldenHashTests.cs` (3 re-pins).
+- other (docs): main spec → **v1.5** (header/status, §4 step 7 spawn phase, §5 spawn-headroom rewrite, §14
+  resolved, v1.4 + v1.5 changelog lines); summoning spec marked **SHIPPED** + §8 hash-region refinement note +
+  §6 outcome wording reconciled to wave-defense; this entry.
+
+**Types & public API added / changed.** Public surface grew by `SpawnSpec` and the two optional `Spawn`
+fields (both default `null` ⇒ source-compatible for non-summoner setups). `Resolve` / `BattleResult` /
+`BattleSetup` signatures unchanged. The canonical hash layout changed (see below).
+
+**Tests added.** Names + key asserted outcomes:
+- `SummoningTests.UnitSummoner_SpawnsAtExactTicks_AscendingSlots_ActsFromNextTick` — summoner (First 2 /
+  Interval 5 / Max 3) ⇒ grunts on **ticks 2, 7, 12** (fate counts {2,3,3,4,5,5} at MaxTicks {2,3,7,8,13,20}),
+  into reserve slots **2,3,4**; the grunt deals its atk-10 the tick *after* spawn (dummy HP 100000 at
+  MaxTicks 3, **99990** at MaxTicks 4) — proving spawned stats (not the summoner's atk 0) and "acts next tick".
+- `…ProducerStructure_Spawns_StopsWhenDestroyed_PersistsAlready_IndestructibleKeepsGoing` — destructible
+  barracks killed at tick 2 after one grunt ⇒ **1** surviving grunt (RemainingHp 500, untouched) + destroyed
+  structure fate; the *indestructible* variant spawns on ticks 1,4,7 ⇒ **3** grunts at the same horizon.
+- `…ExcludeReserve_NeverTargeted_NeverDamagedByAoe_NeverCounted` — an AoE shooter + inert summoner with reserve
+  slots at (0,0) *closer* than the real target T: A still hits the farther T (**990** HP) and the splash
+  (radius 50 over (0,0)) deals the reserve nothing; every reserve slot stays `alive=false`, HP 0, pos (0,0),
+  and the fates are exactly {0,1}.
+- `…CeilingWithSpawns_ExcessDroppedDeterministically_HashStable` — uncapped flood (3/tick) into ceiling 6 ⇒
+  exactly **5** reserve slots filled (fates {0..5}), excess dropped, identical hash across runs.
+- `…RecursiveSummoner_SpawnedUnitSummonsInTurn` — S→C (tick 1)→grandchild G (tick 3); fate count 2/2/3 at
+  MaxTicks 2/3/4, slots {0,1,2}.
+- `DeterminismGatesTests.Gate6Summoner_IndependentBuilds_OneHash_SingleThreadedPastWarmup` — the JIT-shape
+  guard over the *spawn* path: N=1000 single-threaded past the tier-up warmup on `MakeSummonerSetup(7)` ⇒ one
+  hash. **5/5 repeat runs, 0 flakes.**
+- `InvariantFuzzTests.Summoners_Recursive…` — 40 setups with depth-2 recursive unit summoners + producer
+  structures (ceilings 16..63): always terminates, no NaN/Inf, well-formed + reproducible hash, and fates are
+  **strictly ascending / unique / in `[0, n)`** (the exclude-reserve invariant, fuzzed).
+- `HashTests` — added `SpawnCooldownChange…` / `SpawnedSoFarChange…` / `StructureSpawnStateChange…`
+  (each field flips the digest) and `PresentRegion_ReserveSlotsExcluded_ChangeHashOnlyWhenCounted`.
+
+**Determinism & hashes.** All **7** determinism gates (the 6 standing + the summoner Gate 6) + both invariant
+fuzzes green; 99 tests total. **Hash byte-layout CHANGED:** every per-unit block now appends `spawnCooldown`
+(i32 LE) + `spawnedSoFar` (i32 LE), and every per-structure block appends `sSpawnCd` + `sSpawnedSoFar` the
+same way. The hash ranges over the **present region `[0, highWater=nextReserve)`**, not all `UnitCeiling` slots
+(a documented refinement of summoning-spec §8 — see Decisions). **3 goldens re-pinned** (pure layout move, 0 in
+all these non-summoner fields; outcomes byte-identical, still asserted in CombatTests/WaveDefenseTests):
+- `OneVsOne` `13f3…1484` → **`e91411625c4cfeae3043df257bb4950e8a1434173df2a1270a1aa69adab4d325`**
+- `MutualKill` `1d4e…459c` → **`36a2cf1b6b1b5c1a91b59d5b6517f503127d582ba5e9799d87e223d56368ba8a`**
+- `CapitalBreach` `1544…ae8e` → **`747253afc6bd3e6d3e0978dcc36ca89d4dfaa7e70809a3f4ade372aca34f11eb`**
+
+**Decisions & deviations.**
+- **Hash present-region, not the whole ceiling (refines summoning-spec §8).** The spec said "fixed-size hash
+  over all `UnitCeiling` slots". Hashing the full reserve would make *every* battle's digest depend on the
+  ceiling constant (padding for never-alive slots) — a non-summoner battle's hash would shift if someone
+  retuned `UnitCeiling`. Hashing `[0, nextReserve)` keeps the digest a function of what actually happened;
+  `nextReserve` is itself deterministic (ascending lowest-free activation + integer cadence), so determinism
+  holds. Spec §8 updated with this justification.
+- **Reserve pool only when summoning is present** (`n = anySummoner ? UnitCeiling : min(requested, ceiling)`).
+  A battle with no summoner keeps the exact prior SoA size / grid threshold / loop shape, so it is behaviorally
+  byte-identical to Slice 5 — only the two new 0-valued hash fields move it (hence the pure-layout re-pin).
+- **Spawn phase after death/breach/cooldown/cosmetic, before end-check**, with a `preSpawn` high-water freeze
+  so a unit spawned this tick neither acts nor summons until next tick (summoning-spec §5). A summoner killed
+  this tick is `!alive` and skipped.
+- **Cadence = threshold-then-decrement with `spawnCd` init = `FirstSpawnTick`.** An *initial* summoner with
+  `FirstSpawnTick F` first spawns on tick `F`; a *mid-battle* summoner created on tick `T` first spawns on
+  `T + 1 + F` (its first full participating tick is `T+1`) — a consistent "wait F full ticks" rule.
+- **`MaxTotal <= 0` ⇒ no per-summoner cap** (still bounded by `UnitCeiling`). Over-ceiling spawns dropped
+  silently, lowest-index-first (summoning-spec §7).
+- **Spawned unit external `SlotIndex` = its SoA slot** (deterministic id); assumes input unit `SlotIndex`es are
+  the contiguous `[0, initialN)` the loader already expects.
+- **Spec §14 mid-battle-spawning scope decision: RESOLVED / shipped.**
+
+**Gotchas.**
+- The JIT-shape guard applies to the spawn path too: `SpawnOffset` arithmetic in `Activate` is hoisted into
+  named locals before the `Vec2` ctor / clamp calls (never inline ctor args) — same discipline as
+  `MakeSetup`, now covered by the summoner Gate 6.
+- Local *functions* (not delegates) for `RunSummoner` / `Activate` ⇒ no closure heap alloc, so the per-tick
+  zero-alloc efficiency gate stays green; the whole phase is skipped (`if (anySummoner)`) when nothing summons.
+- `ResolveWithState` exposes the full SoA (length `n`), so the exclude-reserve test can assert the untouched
+  reserve slots directly (alive=false, HP 0, pos (0,0)).
+
+**For the next slice.**
+- No placeholders introduced. If a ruleset ever wants **randomized spawn timing/variance**, it must draw from
+  the **sim** stream (summoning-spec §8) — the cadence is currently pure-integer (zero draws), matching the
+  variance-knob discipline from Slice 4.
+- The reserve pool is allocated to `UnitCeiling` **only when a summoner is present**; if a future slice wants
+  spawn headroom unconditionally, flip that at the allocation site (the handle base `n` must stay = the SoA
+  length so target handles keep their `[0,n)` / `[n,n+m)` meaning).
+- Still open from Slice 5: the real BenchmarkDotNet harness (a standalone `bench/` project) if the user wants
+  statistical ms/battle numbers — untouched here.
+
+**Verified by.** `dotnet build -c Release` clean (0 warnings). `dotnet test -c Release` → **99 passed, 0
+failed, 0 skipped**, ~8 s; determinism-gate filter run **5×, 0 flakes**; the summoner setup.json also resolved
+end-to-end through the `resolve` CLI (2 units → 5 fates, `Cleared`). Local, 2026-12-26, ARM64 macOS / .NET 10.
+**Not committed** — left in the working tree for review.

@@ -1,7 +1,8 @@
-# BattleSim — specification (v1.4)
+# BattleSim — specification (v1.5)
 
-Status: **build-ready spec**, written to the locked decisions. Slices 0–4 built; the combat model is now
-**asymmetric wave-defense** (v1.4 reconciled §11 and the §B.1 fidelity flag — see §11).
+Status: **build-ready spec**, written to the locked decisions. Slices 0–6 built; the combat model is
+**asymmetric wave-defense** (v1.4 reconciled §11 and the §B.1 fidelity flag — see §11), and **mid-battle
+summoning shipped in Slice 6** (v1.5; §4 step 7, §5, `docs/battlesim-summoning-spec.md`).
 
 **Target: replicate 9 Kings** — a large-crowd 2-D autobattler where rosters deployed from a card/building
 meta fight automatically (200+ units in late play), with static structures (towers / castle) on the field.
@@ -156,7 +157,12 @@ until an end condition. **Ordered operations within one tick:**
 6. **Breach** — each living **attacker** (the wave, team B) within the defender's Capital `Radius` is removed
    (disposition `Breached`) and costs one life (`PlayerLifeDamage += 1`) — §11. Runs *after* death, so an
    attacker killed this tick does not also breach.
-7. **End check** — the wave is cleared / the battle times out (§11); at `SuddenDeathTick`, begin the ramp.
+7. **Spawn** — each living summoner (units first, then structures, by ascending `SlotIndex`) whose spawn timer
+   is due appends new units into pre-allocated reserve slots, lowest free `SlotIndex` first — §5, and
+   `docs/battlesim-summoning-spec.md`. Runs *after* death (a summoner killed this tick does not spawn) and a
+   unit spawned this tick does not act until next tick. Capped by per-summoner `MaxTotal` and `UnitCeiling`;
+   excess spawns are dropped silently. No-op when nothing summons.
+8. **End check** — the wave is cleared / the battle times out (§11); at `SuddenDeathTick`, begin the ramp.
 
 ## 5. Data model
 
@@ -172,10 +178,11 @@ no damage and is never a valid target. `Fx` / `Vec2` are the only numeric types 
 (§3 seam) — now **fixed-point** (`Fx` = a `long` raw at scale `2^16`, integer ops + integer `sqrt`; doubles
 only at the authoring boundary).
 
-**Spawn headroom.** The unit SoA is **pre-allocated to `UnitCeiling`** so that mid-battle spawning (§8, if in
-scope) is a non-breaking append, not a reallocation — and spawned units get the next free `SlotIndex` in a
-deterministic order. Even if spawning is deferred, pre-allocating keeps the model spawn-ready without a later
-rewrite.
+**Spawn headroom.** The unit SoA is **pre-allocated to `UnitCeiling`** so that mid-battle spawning (§4 step 7;
+**shipped in Slice 6**) is a non-breaking append, not a reallocation — spawned units take the next free
+`SlotIndex` in deterministic ascending order. A summoner is declared by a `SpawnSpec? Spawn` on `UnitStats`
+or `StructureSpec`; reserve slots are canonical-zeroed and `alive = false`, so they are never targeted,
+damaged or counted until activated. The authority for the mechanism is `docs/battlesim-summoning-spec.md`.
 
 ## 6. Movement model — pluggable
 
@@ -419,12 +426,12 @@ proved we never touch engine source, so the split is clean.
 
 ## 14. Open / deferred
 
-- **Mid-battle spawning (summoners, unit-producing structures) — SCOPE DECISION.** 9 Kings has summoner units
-  and unit-producing buildings, so for full fidelity this is likely needed. The data model is already
-  spawn-ready (§5 pre-allocation); what's deferred is the mechanism (a spawn op that appends a unit at the next
-  `SlotIndex`, deterministically) and producer behavior on `StructureSpec`. **Decide for v1:** include a minimal
-  spawn mechanism, or ship v1 with a fixed combatant set and add spawning next. This is the one open design call
-  that touches the sim's own model rather than the seam.
+- **Mid-battle spawning (summoners, unit-producing structures) — DECIDED IN, SHIPPED (Slice 6).** 9 Kings has
+  summoner units and unit-producing buildings, so for full fidelity this was needed. Shipped: a `SpawnSpec?
+  Spawn` on `UnitStats` / `StructureSpec`; the pre-allocated reserve pool (§5) activated lowest-`SlotIndex`
+  first; the §4-step-7 spawn phase with per-summoner `spawnCooldown` / `spawnedSoFar` hashed state; and the
+  exclude-reserve invariant. See `docs/battlesim-summoning-spec.md` (the authority) and the Slice 6 build-log
+  entry. No longer open.
 - **Cross-machine verification** — the fixed-point `Fx` / hash swap **has landed** (integer `long`-raw math,
   so results no longer depend on `double` codegen); what remains deferred is a *cross-machine reproducibility
   gate* proving two different machines agree, needed only if/when server-side or cross-client verification is
@@ -467,3 +474,13 @@ implementations (jitter removed — `Free2D` is RNG-free, with the separation nu
 units *apart*), and the ruleset damage-variance consumer `BattleParams.DamageVariancePct` (§8, default-off),
 which replaces the placeholder movement jitter as the sim-stream consumer so a sim draw now genuinely drives
 the outcome.*
+
+*v1.4 adds (Slice 5 combat-model reconciliation): the outcome model is now **asymmetric wave-defense** —
+`BattleOutcome {Cleared, Breached}` with a defender (team A) Capital as an indestructible breach objective and
+an attacking wave (team B) — replacing the symmetric win/lose/draw of earlier drafts (§11, reference §B.1).*
+
+*v1.5 adds (Slice 6): **mid-battle summoning shipped** — `SpawnSpec? Spawn` on `UnitStats` / `StructureSpec`,
+the §4-step-7 spawn phase over a `UnitCeiling`-sized pre-allocated reserve pool (activated lowest-`SlotIndex`
+first), per-summoner hashed `spawnCooldown` / `spawnedSoFar` state appended to every unit's and structure's
+hash block, and the exclude-reserve invariant (reserve slots are never targeted, damaged or counted). The §14
+spawning scope decision is resolved. `docs/battlesim-summoning-spec.md` is the mechanism authority.*

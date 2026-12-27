@@ -179,6 +179,106 @@ public class InvariantFuzzTests
         }
     }
 
+    // Summoning fuzz (Slice-6 / summoning-spec §11): random setups with UNIT summoners (some recursive — a
+    // spawned unit that itself summons) and PRODUCER structures, over a mix of ceilings small enough to force
+    // reserve exhaustion. Resolving must never crash, never admit a NaN/Inf (reserve slots included), always
+    // terminate within the hard cap, and stay reproducible — and the fates must stay a strictly-ascending,
+    // in-range, unique set of SlotIndices (exclude-reserve: a never-activated reserve slot gets NO fate, and a
+    // spawned ID stays below the ceiling). The sudden-death ramp bites early, but even without it the hard cap
+    // bounds the loop; the real target here is determinism + no-crash under recursive summoning.
+    [Fact]
+    public void Summoners_RecursiveAndProducer_NoNaN_Terminate_Reproducible_FatesWellFormed()
+    {
+        const int arena = 60;
+        for (int s = 0; s < 40; s++)
+        {
+            var rng = Pcg32.Seed((ulong)(70_000 + s), 11);
+            int maxTicks    = 150 + Below(ref rng, 150);   // 150..299
+            int suddenDeath = 40 + Below(ref rng, 40);      // ramp bites early
+            int ceiling     = 16 + Below(ref rng, 48);      // 16..63: small ⇒ reserve exhaustion exercised
+
+            int n = 2 + Below(ref rng, 8);                  // 2..9 initial units
+            var units = ImmutableArray.CreateBuilder<UnitSpec>(n);
+            for (int i = 0; i < n; i++)
+            {
+                int team = Below(ref rng, 2);
+                bool summoner = Below(ref rng, 2) == 1;      // ~half summon (recursion depth up to 2)
+                var stats = RandomUnit(ref rng, summoner ? 2 : 0);
+                var pos = new Vec2(Fx.FromDouble(Unit(ref rng) * arena), Fx.FromDouble(Unit(ref rng) * arena));
+                units.Add(new UnitSpec(i, team, pos, "sum", 1, stats));
+            }
+
+            var structs = ImmutableArray.CreateBuilder<StructureSpec>();
+            if (Below(ref rng, 4) != 0)                      // a defender Capital most of the time
+                structs.Add(new StructureSpec(0, 0, new Vec2(Fx.FromDouble(arena - 4), Fx.FromDouble(arena / 2.0)),
+                                              Fx.FromDouble(2.0 + Unit(ref rng) * 2.0), 100, true, null));
+            int producers = Below(ref rng, 3);              // 0..2 producer barracks
+            for (int t = 0; t < producers; t++)
+            {
+                int si = structs.Count;
+                int sTeam = Below(ref rng, 2);
+                var sPos = new Vec2(Fx.FromDouble(Unit(ref rng) * arena), Fx.FromDouble(Unit(ref rng) * arena));
+                var spawned = RandomUnit(ref rng, 1);
+                var offset  = new Vec2(Fx.FromDouble(Unit(ref rng) * 2 - 1), Fx.FromDouble(Unit(ref rng) * 2 - 1));
+                var spawn = new SpawnSpec(spawned, 2 + Below(ref rng, 6), 3 + Below(ref rng, 10),
+                                          1 + Below(ref rng, 3), Below(ref rng, 10), offset);   // MaxTotal 0 ⇒ uncapped
+                structs.Add(new StructureSpec(si, sTeam, sPos, Fx.FromDouble(0.5 + Unit(ref rng) * 2.0),
+                                              1 + Below(ref rng, 300), false, null, false, spawn));
+            }
+
+            var p = new BattleParams(20, maxTicks, suddenDeath, Fx.FromDouble(arena), Fx.FromDouble(arena), ceiling,
+                                     MovementModel.Free2D, TargetingRule.NearestSticky, 5, Below(ref rng, 41));
+            var setup = new BattleSetup((ulong)(999 + s), "sum", units.MoveToImmutable(), structs.ToImmutable(), p);
+
+            var (result, state) = BattleSim.ResolveWithState(setup);
+
+            Assert.InRange(result.TicksElapsed, 0, maxTicks);
+            foreach (var v in state.Pos)
+            {
+                Assert.True(double.IsFinite(v.X.V), $"summoner seed {s}: NaN/Inf X");
+                Assert.True(double.IsFinite(v.Y.V), $"summoner seed {s}: NaN/Inf Y");
+            }
+            Assert.Matches("^[0-9a-f]{64}$", result.FinalStateHash);
+            Assert.Equal(result.FinalStateHash, BattleSim.Resolve(setup).FinalStateHash);     // reproducible
+
+            // Fates: strictly ascending, unique, in-range SlotIndices (exclude-reserve — no fate for a
+            // never-activated reserve slot, and every spawned ID stays below the ceiling).
+            int prev = -1;
+            foreach (var f in result.UnitFates)
+            {
+                Assert.True(f.SlotIndex > prev, $"summoner seed {s}: fates not ascending/unique");
+                Assert.InRange(f.SlotIndex, 0, ceiling - 1);
+                prev = f.SlotIndex;
+            }
+        }
+    }
+
+    // A random unit, optionally a summoner (recursive up to <paramref name="summonDepth"/> levels). Bounded by
+    // depth and the per-level coin flip, so the nesting is finite.
+    private static UnitStats RandomUnit(ref RngState rng, int summonDepth)
+    {
+        long hp  = 10 + Below(ref rng, 100);
+        long atk = Below(ref rng, 30);
+        int  cd  = 1 + Below(ref rng, 12);
+        bool ranged = Below(ref rng, 3) == 0;
+        SpawnSpec? spawn = null;
+        if (summonDepth > 0 && Below(ref rng, 2) == 1)
+        {
+            var child  = RandomUnit(ref rng, summonDepth - 1);
+            var offset = new Vec2(Fx.FromDouble(Unit(ref rng) * 2 - 1), Fx.FromDouble(Unit(ref rng) * 2 - 1));
+            spawn = new SpawnSpec(child, 2 + Below(ref rng, 6), 3 + Below(ref rng, 8),
+                                  1 + Below(ref rng, 2), Below(ref rng, 8), offset);
+        }
+        return new UnitStats(
+            hp, atk, cd,
+            Range: Fx.FromDouble(ranged ? 5.0 + Unit(ref rng) * 15.0 : 0.5 + Unit(ref rng) * 3.0),
+            Speed: Fx.FromDouble(0.2 + Unit(ref rng) * 1.2),
+            Attack: ranged ? AttackKind.Projectile : AttackKind.Melee,
+            ProjectileSpeed: Fx.FromDouble(ranged ? 2.0 + Unit(ref rng) * 30.0 : 0.0),
+            SplashRadius: Fx.FromDouble(ranged && Below(ref rng, 2) == 1 ? 1.0 + Unit(ref rng) * 4.0 : 0.0),
+            Spawn: spawn);
+    }
+
     private static int Below(ref RngState s, uint bound)
     {
         var (ns, v) = Pcg32.NextBelow(s, bound);

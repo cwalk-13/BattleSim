@@ -1,9 +1,11 @@
 # BattleSim — summoning spec (addendum to `battlesim-spec.md`)
 
-Status: **resolves the §14 "mid-battle spawning" scope decision — decided IN for v1.** This is an addendum to
-the main BattleSim spec; it inherits all of its locked decisions, determinism rules, and types, and specifies
-the one subsystem §14 left open. Build it as **Slice 6**, after Slices 3 (structures) and 5 (unit ceiling +
-battle-length guards) are in place.
+Status: **SHIPPED in Slice 6.** Resolved the main spec's §14 "mid-battle spawning" scope decision — decided
+IN for v1. This is an addendum to the main BattleSim spec; it inherits all of its locked decisions,
+determinism rules, and types, and specified the one subsystem §14 left open. Implemented on top of Slices 3
+(structures) and 5 (unit ceiling + battle-length guards); see the Slice 6 build-log entry for what landed and
+the one documented refinement (the hash covers the present region `[0, highWater)`, not all `UnitCeiling`
+slots — see §8 below).
 
 ## Why this is easy here (and the engine boundary)
 
@@ -106,8 +108,10 @@ battle**:
 
 - **Targeting** must never pick a reserve slot (only `alive` units/structures are targetable).
 - **Combat** (melee/projectile/AoE) never damages a reserve slot.
-- **Outcome** (win/lose/draw, surviving-count, `PlayerLifeDamage`) counts only `alive` units — a reserve slot
-  is neither a survivor nor a casualty.
+- **Outcome** (the wave-defense `Cleared` / `Breached` end-check, surviving-count, `PlayerLifeDamage`) counts
+  only `alive` units — a reserve slot is neither a living attacker that keeps the battle going, nor a breacher,
+  nor a casualty. (The main spec's outcome model was reconciled to asymmetric wave-defense in v1.4; this
+  addendum predates that and said "win/lose/draw" — the invariant is unchanged either way.)
 
 This is exactly the bug class the fuzz catches; make it an explicit invariant.
 
@@ -123,9 +127,18 @@ This is exactly the bug class the fuzz catches; make it an explicit invariant.
 
 ## 8. Determinism & the hash
 
-- **Fixed-size hash over all `UnitCeiling` slots**, reserve slots in their canonical inactive state
-  (`alive = false`, zeroed), so a spawn simply flips a slot's hashed state — the layout stays fixed-size.
-- Per-summoner `spawnCooldown` / `spawnedSoFar` are hashed (see §3).
+- **Hash covers the present region `[0, highWater)`** — the slots ever activated this battle (initial units
+  plus everything spawned), by ascending `SlotIndex`. **Refined from the original "fixed-size over all
+  `UnitCeiling` slots":** hashing the whole reserve would make every battle's digest depend on the
+  `UnitCeiling` constant (padding bytes for slots that never come alive), so a non-summoner battle's hash would
+  shift whenever the ceiling changed. Hashing the present region keeps the hash a function of *what actually
+  happened*: `highWater` is itself a deterministic function of the setup (ascending lowest-free activation +
+  integer cadence), so same setup ⇒ same `highWater` ⇒ same hash. Reserve slots not yet activated contribute
+  nothing (consistent with the exclude-reserve invariant, §6). A spawn still just "flips a slot alive" within
+  that region.
+- Per-summoner `spawnCooldown` / `spawnedSoFar` are hashed (see §3), appended after every unit's and
+  structure's existing block — this moved all prior goldens by a pure layout change (they read 0 for
+  non-summoners); re-pinned in Slice 6.
 - Slot activation order is deterministic (ascending free index); spawn timing is integer-cadence (no RNG). If a
   ruleset ever wants randomized spawn timing/variance, it must draw from the **sim** stream (never cosmetic),
   per the main spec.

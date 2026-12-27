@@ -153,8 +153,9 @@ internal sealed class Free2D : IMovementStrategy
     /// SlotIndex (spec §6 "clamp out of structure footprints"; no pathfinding). A point strictly inside a
     /// disc is projected onto the circle boundary; a coincident point is pushed +X by Radius (deterministic).
     /// Fixed-point truncation can leave the result a hair inside, so footprint assertions allow a small
-    /// tolerance. Dead structures free their footprint (skipped).</summary>
-    private static Vec2 ClampOutOfStructures(Vec2 pt, ReadOnlySpan<Vec2> sPos, ReadOnlySpan<Fx> sRadius, ReadOnlySpan<bool> sAlive)
+    /// tolerance. Dead structures free their footprint (skipped). <b>Internal</b> so the Slice-6 spawn path
+    /// (<c>BattleSim</c>) can place a freshly-summoned unit out of footprints with the identical rule.</summary>
+    internal static Vec2 ClampOutOfStructures(Vec2 pt, ReadOnlySpan<Vec2> sPos, ReadOnlySpan<Fx> sRadius, ReadOnlySpan<bool> sAlive)
     {
         for (int s = 0; s < sPos.Length; s++)
         {

@@ -13,16 +13,19 @@ the meta game, the roster→battle seam, and rendering are **out of scope** and 
 
 ## Current status — read first
 
-- **Slices 0–4 are built, green & reviewed** (plus the fixed-point `Fx` v2 swap, pulled in before Slice 3).
-  Solution `BattleSim.slnx` (the .NET 10 XML solution format), library `src/Autobattler.Battle`, a minimal
-  runner `src/Autobattler.Battle.Cli`, xUnit tests `tests/Autobattler.Battle.Tests`, and GitHub Actions CI
-  (`.github/workflows/ci.yml`). `dotnet build` / `dotnet test` are clean (74 tests); all **6** determinism
-  gates + the invariant fuzz pass.
+- **Slices 0–6 are built, green & reviewed** (plus the fixed-point `Fx` v2 swap before Slice 3, and the
+  asymmetric wave-defense combat-model reconciliation before Slice 5 — the outcome model is now
+  `Cleared` / `Breached`, not win/lose/draw). Solution `BattleSim.slnx` (the .NET 10 XML solution format),
+  library `src/Autobattler.Battle`, a minimal runner `src/Autobattler.Battle.Cli`, xUnit tests
+  `tests/Autobattler.Battle.Tests`, and GitHub Actions CI (`.github/workflows/ci.yml`). `dotnet build` /
+  `dotnet test` are clean (**99 tests**); all **7** determinism gates + both invariant fuzzes pass.
 - **Slice 1 landed real melee combat** — the §4 tick loop (retarget → move → attack → death → end-check):
   per-unit `UnitStats`, sticky targeting, advance-to-range `Free2D` movement, flat-damage melee via
   `pendingDamage` + tick-start HP snapshot, integer cooldowns, a death phase that resolves mutual kills,
-  §11 win/lose/draw + `PlayerLifeDamage`, and `BattleResult` with `UnitFate`s. The per-unit hash layout is
-  `{x, y, hp, cooldown, targetSlot, alive}`; the first battle-result goldens are pinned (see `GoldenHashTests`).
+  §11 outcome (then win/lose/draw; reconciled to wave-defense `Cleared`/`Breached` before Slice 5) +
+  `PlayerLifeDamage`, and `BattleResult` with `UnitFate`s. The per-unit hash layout was then
+  `{x, y, hp, cooldown, targetSlot, alive}` (Slice 6 appended `{spawnCooldown, spawnedSoFar}`); the first
+  battle-result goldens are pinned (see `GoldenHashTests`).
 - **Slice 2 landed ranged + projectiles + AoE** — the `AttackKind.Projectile` branch spawns homing,
   guaranteed-hit projectiles resolved on a computed arrival tick (`ceil(dist / projectileSpeed / dt)`) in a
   new projectile-resolve phase (point or `SplashRadius` AoE, enemies by ascending slot); orphan ⇒ fizzle,
@@ -38,18 +41,35 @@ the meta game, the roster→battle seam, and rendering are **out of scope** and 
   units clamp out of), targetable/damageable; armed towers (`Weapon != null`) attack enemy units; a destroyed
   `IsCastle` castle ends the battle (§11). `targetSlot` is an encoded handle (`[0,n)`=unit, `[n,n+m)`=structure,
   `-1`=none). The hash appends a per-structure `{hp, alive}` block **after** the per-unit block — **empty at
-  m=0, so the Slice-1/2 goldens are unchanged**. Mid-battle spawning (spec §14) is now **decided IN** → Slice 6
-  (`docs/battlesim-summoning-spec.md`); `SpawnSpec` not added yet.
+  m=0, so the Slice-1/2 goldens are unchanged**. Mid-battle spawning (spec §14) was **decided IN** → Slice 6
+  (`docs/battlesim-summoning-spec.md`); **now shipped** (see the Slice 6 bullet).
 - **Slice 4 landed the movement abstraction + Free2D hardening** — movement is behind `IMovementStrategy`
   (`Movement.cs`: `Free2D` v1, `Lane` / `Side1D` constrained stubs, selected by `BattleParams.Movement` via a
   switch). The **placeholder jitter is gone**; the real sim-stream consumer is a **default-off** ruleset
   damage-variance knob `BattleParams.DamageVariancePct` (off ⇒ flat damage, zero sim draws). The separation
   nudge was **fixed** (it was inverted — pulled same-team units together; now pushes apart). The three goldens
   re-pinned for the jitter removal; no hash-layout change.
-- **Still NOT built (next slices):** the spatial grid + sudden-death ramp + `UnitCeiling` + full
-  `resolve setup.json → result.json` CLI (**Slice 5**), and mid-battle spawning (**Slice 6**, decided IN —
-  `docs/battlesim-summoning-spec.md`). Queries are still naive O(n²)/O(n·m); the grid must stay byte-identical
-  to the naive reference (grid ≡ naive equivalence test).
+- **Slice 5 landed scale + the resolve CLI** — a uniform `SpatialGrid` (separation + AoE queries), **byte-
+  identical to the naive O(n²) reference** (engaged by unit count, `Auto` threshold 100; a `GridEquivalence`
+  gate proves the identity); the §9 **sudden-death ramp** (escalating 2%/tick of MaxHp from `SuddenDeathTick`,
+  mobile units only, via `pendingDamage`); deterministic **`UnitCeiling` enforcement** (keep lowest-`SlotIndex`);
+  order-preserving projectile-list compaction; and the thin **`resolve setup.json → result.json` CLI**
+  (`CliJson.cs`). No hash-layout change. Nearest-enemy targeting stays O(n²) (runs only every
+  `RetargetEveryTicks`).
+- **Slice 6 landed mid-battle summoning** — a `SpawnSpec? Spawn` on `UnitStats` / `StructureSpec` makes a
+  summoner; the unit SoA is **pre-allocated to `UnitCeiling`** (only when a summoner is present) as a reserve
+  pool, and a new §4 **spawn phase** (after death/breach, before end-check; units then structures, ascending)
+  appends units into the **lowest free `SlotIndex`** on an integer cadence (`FirstSpawnTick` / `IntervalTicks`
+  / `CountPerSpawn` / `MaxTotal`). Per-summoner `spawnCooldown` / `spawnedSoFar` are hashed — the hash gained
+  `{spawnCooldown, spawnedSoFar}` on **every** unit and structure block, so **all 3 goldens were re-pinned**
+  (pure layout move). The hash covers the present region `[0, highWater)`, not all ceiling slots (refines
+  summoning-spec §8). **Exclude-reserve** invariant: reserve slots are never targeted, damaged (incl. AoE over
+  their zeroed position) or counted. Summoner **Gate 6** guards the spawn path. The spec §14 scope decision is
+  now resolved.
+- **All planned slices (0–6) are built.** Deferred, not a slice: a cross-machine reproducibility gate (spec
+  §14 — only if server-side verification is ever wanted) and a BenchmarkDotNet ms/battle harness (a standalone
+  `bench/` project — the in-process throughput tracker stands in for now). The spatial grid stays byte-
+  identical to the naive reference (the grid ≡ naive equivalence gate is permanent).
 - **Engine kernel copied in.** `src/Autobattler.Battle/Pcg32.cs` is a **verbatim copy** of the engine's
   `src/TabletopEngine.Core/Rng.cs` (only the namespace changed — copied, never referenced). The KAT
   matches the engine: `Pcg32Tests.MatchesEngineRng` compares it against a pristine copy of the engine
@@ -116,18 +136,20 @@ Each rule below, if violated, silently corrupts the hash:
   themselves. This holds even when a slice's tests and gates are all green.
 - **One slice per Claude Code session** (per the build plan). Don't start the next slice until the current
   one's tests are green *and* reviewed.
-- **When a slice lands, append to the build log.** Once a slice's behavioral tests, the 5 gates, and the
-  invariant fuzz are green *and* reviewed, add a dated entry to `docs/build-log.md` *before the session ends* —
+- **When a slice lands, append to the build log.** Once a slice's behavioral tests, the determinism gates, and
+  the invariant fuzz are green *and* reviewed, add a dated entry to `docs/build-log.md` *before the session ends* —
   the next slice's agent reads it to pick up where you left off. **Append; never rewrite a past entry.** Capture
   at least: what the slice built; files and public types/API added or changed; tests added and their key
   asserted outcomes; any golden-hash (re-)pin with its one-line justification, the new value, and any
   hash-layout change; decisions and deviations from the spec/plan (and why); placeholders/TODOs the next slice
   must remove (e.g. the movement jitter); gotchas that cost time; and what the next slice should do first or
   watch for. The file header carries the entry template — follow it so every slice is documented alike.
-- **The 5 determinism gates are permanent regression tests** run on every slice — never rewritten per slice:
+- **The determinism gates are permanent regression tests** run on every slice — never rewritten per slice:
   (1) same setup → one hash over ≥2000 in-process runs; (2) fresh-*process* reproducibility;
   (3) fuzz ≥500 setups ×2 — each pair identical and the set highly distinct; (4) cosmetic-stream separation;
-  (5) seed sensitivity. Plus the always-terminates / no-`NaN` invariant fuzz.
+  (5) seed sensitivity; **(6)** the single-threaded, past-warmup **JIT-shape guard** (Gate 6 — added with
+  `Fx` v2; Slice 6 added a **summoner-path variant**, so 7 gate tests now). Plus the always-terminates /
+  no-`NaN` invariant fuzz (now also a recursive-summoner variant).
 - **Golden hashes live in the repo.** When a slice legitimately changes battle results, re-pin the golden
   hash **in the PR with a one-line justification — never silently.** Hash *stability* must still hold.
 - **Optimizations get equivalence tests** (optimized output byte-matches the reference) + perf assertions —
@@ -144,8 +166,10 @@ stats are already final (synergies pre-applied; BattleSim is synergy-agnostic). 
 rendering are separate efforts. `ResolveTraced` (per-tick frames) is **rendering-only** and must never feed
 the authoritative `Resolve` path.
 
-One genuinely open design call (spec §14): whether v1 includes **mid-battle spawning**. Don't assume —
-confirm before building it.
+The spec §14 "mid-battle spawning" scope decision is **resolved — decided IN and shipped in Slice 6**
+(`docs/battlesim-summoning-spec.md`). No open design call touches the sim's own model now; the remaining §14
+items (cross-machine gate, 1-D/lane movement, in-battle player input, HP carry-over) are deferred or
+out-of-scope, not open questions.
 
 ## Build & test commands
 
@@ -157,7 +181,7 @@ dotnet build
 dotnet test
 ```
 
-`dotnet test` runs the unit tests and all 5 determinism gates — including the fresh-process gate, which
+`dotnet test` runs the unit tests and all 7 determinism gates — including the fresh-process gate, which
 launches the CLI (`src/Autobattler.Battle.Cli`) as a child process. The minimal CLI prints a
 `FinalStateHash` for a seed:
 
@@ -165,4 +189,8 @@ launches the CLI (`src/Autobattler.Battle.Cli`) as a child process. The minimal 
 dotnet run --project src/Autobattler.Battle.Cli -- --seed 7
 ```
 
-The full `resolve setup.json → result.json` CLI arrives with Slice 5.
+The full `resolve setup.json → result.json` CLI landed in Slice 5:
+
+```bash
+dotnet run --project src/Autobattler.Battle.Cli -- resolve setup.json result.json
+```

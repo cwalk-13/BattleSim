@@ -8,11 +8,12 @@ namespace Autobattler.Battle.Tests;
 /// scenarios is pinned in-repo. Hash STABILITY must always hold; the pinned VALUES change only when a
 /// slice legitimately changes battle results, and only re-pinned deliberately with a one-line justification.
 /// <para>
-/// Re-pinned in the combat-model reconciliation (wave-defense). See the constants below for the one-line
-/// justification: the no-Capital melee goldens (<see cref="OneVsOne"/> / <see cref="MutualKill"/>) are
-/// unchanged (attackers fall back to nearest-enemy pursuit, identical trajectory), while the old symmetric
-/// CastleFall scenario is retired for a <see cref="CapitalBreach"/> scenario (the Capital is now an
-/// indestructible breach objective, not a destructible castle), so that value is replaced.
+/// Re-pinned in Slice 6 (mid-battle summoning): the canonical hash layout gained two per-summoner fields —
+/// <c>spawnCooldown</c> and <c>spawnedSoFar</c> — appended to EVERY unit's and structure's block (they read 0
+/// for these non-summoner scenarios, but the extra bytes move the digest). This is a pure LAYOUT re-pin: the
+/// three scenarios' observable outcomes are byte-identical to the prior (wave-defense) run — still asserted in
+/// CombatTests / WaveDefenseTests — and none of them summons. (Prior wave-defense values were OneVsOne
+/// 13f3…1484, MutualKill 1d4e…459c, CapitalBreach 1544…ae8e.)
 /// </para>
 /// </summary>
 public class GoldenHashTests
@@ -52,16 +53,15 @@ public class GoldenHashTests
             S(0, 0, 50, 50, 3, 100, castle: true)),        // defender Capital (indestructible objective)
         P(10));
 
-    // Re-pinned in the combat-model reconciliation (wave-defense; spec §11, reference §B.1). Justification —
-    // OneVsOne / MutualKill have NO Capital, so the attacker (team B) falls back to nearest-enemy pursuit —
-    // byte-identical movement and combat to the prior (Slice-4) run — hence their VALUES ARE UNCHANGED
-    // (13f3…1484 / 1d4e…459c); only their asserted OUTCOME changed (TeamAWin/Draw → Cleared), which the hash
-    // never encoded. CapitalBreach REPLACES the old CastleFall: the Capital is now an indestructible breach
-    // objective (not a destructible castle), so the scenario and its hash are new (prior CastleFall was
-    // 80db…b3e8). Variance is OFF in all three ⇒ zero sim draws.
-    private const string OneVsOneGolden     = "13f3260cd779654dd79b6407219115622ee2263a6d83407db8e86f273bee1484";
-    private const string MutualKillGolden   = "1d4eff942f8237aa9508c0813dd6e09cd970d5b3a5b8e0179d40278e4068459c";
-    private const string CapitalBreachGolden = "1544f53b5efb04929de6126bfd33f727b152eed2c1a67db7acf541ac372eae8e";
+    // Re-pinned in Slice 6 (mid-battle summoning). Justification: the hash layout gained the two per-summoner
+    // fields (spawnCooldown, spawnedSoFar) on every unit AND structure block (summoning-spec §3); they are 0
+    // here (no summoners), but the added bytes change the digest — a LAYOUT re-pin, not a behavior change.
+    // Outcomes are byte-identical to the wave-defense run and still asserted in CombatTests/WaveDefenseTests;
+    // variance is OFF in all three ⇒ zero sim draws. Prior values: OneVsOne 13f3…1484, MutualKill 1d4e…459c,
+    // CapitalBreach 1544…ae8e.
+    private const string OneVsOneGolden     = "e91411625c4cfeae3043df257bb4950e8a1434173df2a1270a1aa69adab4d325";
+    private const string MutualKillGolden   = "36a2cf1b6b1b5c1a91b59d5b6517f503127d582ba5e9799d87e223d56368ba8a";
+    private const string CapitalBreachGolden = "747253afc6bd3e6d3e0978dcc36ca89d4dfaa7e70809a3f4ade372aca34f11eb";
 
     [Fact]
     public void OneVsOne_GoldenHash_Stable() =>
