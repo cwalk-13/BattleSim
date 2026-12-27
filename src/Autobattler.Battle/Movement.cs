@@ -47,7 +47,7 @@ internal readonly ref struct MoveContext
 
 /// <summary>
 /// A pluggable movement model (spec §3/§6). Given a unit's current position, its already-resolved target
-/// point and the distance to stop short at (<paramref name="stopAt"/> — <c>Range</c> for a unit target,
+/// point and the distance to stop short at (<c>stopAt</c> — <c>Range</c> for a unit target,
 /// <c>Range + Radius</c> for a structure, decided by the caller), it returns the unit's next position for
 /// this tick. <b>Fully deterministic — NO RNG:</b> once real combat lands the sim stream feeds damage
 /// variance, never movement (spec §3). The loop makes no 2-D assumption beyond this return, so the
