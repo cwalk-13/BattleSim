@@ -7,6 +7,38 @@
     <LangVersion>latest</LangVersion>
   </PropertyGroup>
 
+  <!-- NuGet package metadata. Packaging only: this changes no sim behaviour, the hash layout, or the
+       public types. The package id matches the assembly/root namespace so a consumer's `using` lines up. -->
+  <PropertyGroup>
+    <PackageId>Autobattler.Battle</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>cwalk-13</Authors>
+    <Product>BattleSim</Product>
+    <Copyright>Copyright (c) 2026 cwalk-13</Copyright>
+    <Description>Pure, headless, deterministic .NET battle simulator for 9 Kings-style autobattlers. One entry point — BattleSim.Resolve(BattleSetup) → BattleResult — turns a fully-specified roster + seed into a battle outcome and a reproducible, byte-identical FinalStateHash. No rendering, no threads, no I/O, no wall-clock. Self-contained (the only engine-derived code is a verbatim-copied PCG32 RNG kernel).</Description>
+    <PackageTags>autobattler;deterministic;simulation;game-dev;battle;headless;fixed-point;rng;9kings</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/cwalk-13/BattleSim.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>https://github.com/cwalk-13/BattleSim</PackageProjectUrl>
+
+    <!-- Ship the public API's XML docs to consumers; the public surface is richly documented.
+         CS1591 (missing doc on a public member) is suppressed so the not-yet-documented support
+         types don't turn the packaged build noisy — no behaviour impact. -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+
+    <!-- Symbols for debugging the package. -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The repo README doubles as the package README (PackageReadmeFile above). -->
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
   <ItemGroup>
     <!-- Hash() is internal so the hash-sanity tests can exercise it directly. -->
     <InternalsVisibleTo Include="Autobattler.Battle.Tests" />
