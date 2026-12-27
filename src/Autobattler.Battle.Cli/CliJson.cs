@@ -91,11 +91,29 @@ internal static class CliJson
         public string Attack { get; set; } = "Melee";
         public double ProjectileSpeed { get; set; }
         public double SplashRadius { get; set; }
+        public SpawnDto? Spawn { get; set; }               // Slice-6: summoner unit (null = not a summoner)
 
         public UnitStats ToDomain() => new(
             MaxHp, Atk, CooldownTicks, Fx.FromDouble(Range), Fx.FromDouble(Speed),
             Enum.Parse<AttackKind>(Attack, ignoreCase: true),
-            Fx.FromDouble(ProjectileSpeed), Fx.FromDouble(SplashRadius));
+            Fx.FromDouble(ProjectileSpeed), Fx.FromDouble(SplashRadius), Spawn?.ToDomain());
+    }
+
+    // Slice-6 SpawnSpec DTO. Spawned recurses through StatsDto (a spawned unit may itself summon). Offsets are
+    // doubles at the authoring boundary → Fx, like every other geometry field.
+    internal sealed class SpawnDto
+    {
+        public StatsDto Spawned { get; set; } = new();
+        public int FirstSpawnTick { get; set; }
+        public int IntervalTicks { get; set; } = 1;
+        public int CountPerSpawn { get; set; } = 1;
+        public int MaxTotal { get; set; }
+        public double OffsetX { get; set; }
+        public double OffsetY { get; set; }
+
+        public SpawnSpec ToDomain() => new(
+            Spawned.ToDomain(), FirstSpawnTick, IntervalTicks, CountPerSpawn, MaxTotal,
+            new Vec2(Fx.FromDouble(OffsetX), Fx.FromDouble(OffsetY)));
     }
 
     internal sealed class UnitDto
@@ -123,10 +141,11 @@ internal static class CliJson
         public bool IsCastle { get; set; }
         public bool Indestructible { get; set; }
         public StatsDto? Weapon { get; set; }
+        public SpawnDto? Spawn { get; set; }               // Slice-6: producer structure (null = non-producer)
 
         public StructureSpec ToDomain() => new(
             SlotIndex, Team, new Vec2(Fx.FromDouble(X), Fx.FromDouble(Y)), Fx.FromDouble(Radius),
-            MaxHp, IsCastle, Weapon?.ToDomain(), Indestructible);
+            MaxHp, IsCastle, Weapon?.ToDomain(), Indestructible, Spawn?.ToDomain());
     }
 
     // ---- output DTOs (enums written by name via JsonStringEnumConverter) -----------------------------

@@ -58,6 +58,12 @@ public static class BattleSim
     // few dozen ticks of SuddenDeathTick, well before the MaxTicks hard cap.
     private const long RampBpPerTick = 200;
 
+    // Canonical stats for an inactive reserve slot (Slice-6 summoning): all-zero, melee, no spawn. Never read
+    // while the slot is reserve (alive=false skips it everywhere); overwritten on activation. Exists only so
+    // the (non-nullable) stats SoA has a well-defined, deterministic value in the reserve range.
+    private static readonly UnitStats ReserveStats =
+        new(0, 0, 0, Fx.Zero, Fx.Zero, AttackKind.Melee, Fx.Zero, Fx.Zero, null);
+
     /// <summary>Resolve with an explicit grid mode (Slice-5; internal). <c>GridEquivalenceTests</c> forces
     /// <see cref="GridMode.ForceNaive"/> and <see cref="GridMode.ForceGrid"/> on one setup and asserts a
     /// byte-identical <c>FinalStateHash</c> — the grid is a performance change only.</summary>
@@ -66,37 +72,62 @@ public static class BattleSim
         var p = setup.Params;
         int requested = setup.Units.Length;
 
-        // UnitCeiling enforcement (spec §9): the sim defensively caps the roster at UnitCeiling. The
-        // orchestrator normally keeps the field within the ceiling; if a setup still exceeds it we keep the
-        // LOWEST-SlotIndex UnitCeiling units (deterministic) and omit the rest. All v1 setups are ≤ 200 = the
-        // ceiling, so this is a no-op for them and their hashes are unchanged. (Pre-allocating the SoA to the
-        // full ceiling for spawn headroom is a Slice-6 concern; here we size to the effective count.)
-        int ceiling = p.UnitCeiling > 0 ? p.UnitCeiling : requested;
-        int n = Math.Min(requested, ceiling);
+        // UnitCeiling enforcement (spec §9) + the Slice-6 reserve pool (summoning-spec §4/§5). The sim
+        // defensively caps the roster at UnitCeiling, keeping the LOWEST-SlotIndex units (deterministic) and
+        // omitting the rest; `initialN` is that live starting roster. For mid-battle summoning the unit SoA is
+        // PRE-ALLOCATED to the full ceiling so a spawn is an append into a reserve slot, never a realloc:
+        // slots [initialN, cap) are the reserve (alive=false, canonical-zeroed), activated lowest-index-first.
+        // We only pay that headroom when a summoner is actually present, so every non-summoning battle keeps
+        // `cap == initialN` and is byte-for-byte unchanged (same SoA length, loops, grid threshold, hash
+        // region) — the +2 hashed per-summoner fields below are the only change those battles see.
+        int ceiling  = p.UnitCeiling > 0 ? p.UnitCeiling : requested;
+        int initialN = Math.Min(requested, ceiling);
 
         // Sort ALL requested units by ascending SlotIndex (defensive; input is normally already sorted), then
-        // load the first n — the lowest SlotIndices. SlotIndex is the canonical identity; the SoA index after
-        // sorting == ascending-SlotIndex position.
+        // load the first initialN — the lowest SlotIndices. SlotIndex is the canonical identity; the SoA index
+        // after sorting == ascending-SlotIndex position. (Spawned units take their SoA-slot index as their
+        // SlotIndex — unique & ascending iff the initial units use the contiguous [0, initialN) convention the
+        // orchestrator/scenarios follow; see summoning-spec §4.)
         var order = new int[requested];
         for (int i = 0; i < requested; i++) order[i] = i;
         Array.Sort(order, (a, b) => setup.Units[a].SlotIndex.CompareTo(setup.Units[b].SlotIndex));
 
-        var pos        = new Vec2[n];
-        var hp         = new long[n];
-        var cooldown   = new int[n];
-        var targetSlot = new int[n];
-        var team       = new int[n];
-        var alive      = new bool[n];
-        var kills      = new int[n];
-        var extSlot    = new int[n];              // external SlotIndex, for the fates
-        var stats      = new UnitStats[n];
-        for (int i = 0; i < n; i++)
+        // Does any LOADED unit or any structure carry a SpawnSpec? Only then reserve ceiling headroom.
+        bool anySummoner = false;
+        for (int i = 0; i < initialN && !anySummoner; i++)
+            if (setup.Units[order[i]].Stats.Spawn is not null) anySummoner = true;
+        if (!anySummoner && !setup.Structures.IsDefaultOrEmpty)
+            foreach (var s in setup.Structures) { if (s.Spawn is not null) { anySummoner = true; break; } }
+
+        int n = anySummoner ? ceiling : initialN;      // physical unit-SoA length AND the target-handle base
+
+        var pos          = new Vec2[n];
+        var hp           = new long[n];
+        var cooldown     = new int[n];
+        var targetSlot   = new int[n];
+        var team         = new int[n];
+        var alive        = new bool[n];
+        var kills        = new int[n];
+        var extSlot      = new int[n];            // external SlotIndex, for the fates
+        var stats        = new UnitStats[n];
+        var spawnCd      = new int[n];            // Slice-6 per-summoner: ticks until next spawn (HASHED, §3)
+        var spawnedSoFar = new int[n];            // Slice-6 per-summoner: units produced so far   (HASHED, §3)
+        var present      = new bool[n];           // ever-activated? (initial units + activated reserve slots)
+        for (int i = 0; i < initialN; i++)
         {
             var u = setup.Units[order[i]];
             pos[i] = u.Pos; team[i] = u.Team; stats[i] = u.Stats;
             hp[i] = u.Stats.MaxHp; cooldown[i] = 0;    // cooldown 0 ⇒ ready on tick 0
             targetSlot[i] = -1; alive[i] = u.Stats.MaxHp > 0; kills[i] = 0; extSlot[i] = u.SlotIndex;
+            spawnCd[i] = u.Stats.Spawn?.FirstSpawnTick ?? 0; spawnedSoFar[i] = 0; present[i] = true;
         }
+        for (int i = initialN; i < n; i++)             // reserve pool: canonical inactive state (summoning-spec §4)
+        {
+            pos[i] = default; team[i] = 0; stats[i] = ReserveStats;
+            hp[i] = 0; cooldown[i] = 0; targetSlot[i] = -1; alive[i] = false; kills[i] = 0; extSlot[i] = i;
+            spawnCd[i] = 0; spawnedSoFar[i] = 0; present[i] = false;
+        }
+        int nextReserve = initialN;                    // lowest free reserve slot (ascending allocation cursor)
 
         // Structures as a SECOND SoA (spec §5): static, occupy space (a Radius disc), targetable/damageable,
         // and — if armed (Weapon != null) — attacking. Loaded in ascending SlotIndex (own identity space,
@@ -122,6 +153,9 @@ public static class BattleSim
         var sCooldown = new int[m];
         var sTarget   = new int[m];
         var sExtSlot  = new int[m];
+        var sSpawn       = new SpawnSpec?[m];     // Slice-6: producer SpawnSpec (null = inert/non-producer)
+        var sSpawnCd      = new int[m];           // Slice-6 per-producer: ticks until next spawn (HASHED, §3)
+        var sSpawnedSoFar = new int[m];           // Slice-6 per-producer: units produced so far   (HASHED, §3)
         for (int i = 0; i < m; i++)
         {
             var s = structs[sOrder[i]];
@@ -130,6 +164,7 @@ public static class BattleSim
             sIsCastle[i] = s.IsCastle; sInvuln[i] = invuln; sWeapon[i] = s.Weapon;
             sAlive[i] = invuln || s.MaxHp > 0;               // an invulnerable structure stands regardless of HP
             sCooldown[i] = 0; sTarget[i] = -1; sExtSlot[i] = s.SlotIndex;
+            sSpawn[i] = s.Spawn; sSpawnCd[i] = s.Spawn?.FirstSpawnTick ?? 0; sSpawnedSoFar[i] = 0;
         }
         var sPending = new long[m];
 
@@ -168,6 +203,47 @@ public static class BattleSim
         bool useGrid = n > 0 && (mode == GridMode.ForceGrid || (mode == GridMode.Auto && n > GridThreshold));
         SpatialGrid? grid = useGrid ? new SpatialGrid(n) : null;
         int[]? gridScratch = useGrid ? new int[n] : null;
+
+        // --- Slice-6 summoning helpers (local functions — captured by ref, allocate nothing per tick) -------
+        // Run one living summoner's cadence this tick (summoning-spec §5). Threshold-then-decrement so the
+        // first spawn lands exactly on FirstSpawnTick and subsequent spawns every IntervalTicks; `cd` /
+        // `produced` are the hashed per-summoner SoA fields (passed by ref). MaxTotal ≤ 0 ⇒ no per-summoner
+        // cap (bounded only by UnitCeiling). An exhausted reserve drops the spawn silently (summoning-spec §7).
+        void RunSummoner(SpawnSpec sp, int ownerTeam, Vec2 ownerPos, ref int cd, ref int produced)
+        {
+            if (cd <= 0)
+            {
+                int remaining = sp.MaxTotal > 0 ? sp.MaxTotal - produced : int.MaxValue;
+                int want = sp.CountPerSpawn < remaining ? sp.CountPerSpawn : remaining;   // hoisted — JIT-SHAPE GUARD
+                for (int c = 0; c < want; c++)
+                {
+                    if (nextReserve >= n) break;                 // reserve exhausted (hit UnitCeiling) ⇒ drop silently
+                    int slot = nextReserve;
+                    nextReserve = slot + 1;
+                    Activate(slot, sp.Spawned, ownerTeam, ownerPos, sp.SpawnOffset);
+                    produced++;
+                }
+                cd = sp.IntervalTicks;                           // re-arm to the cadence
+            }
+            cd--;                                                // count down toward the next spawn
+        }
+
+        // Activate the lowest free reserve slot as a freshly-summoned unit (summoning-spec §4). Position =
+        // owner.pos + offset, clamped to the arena and out of structure footprints (the identical Free2D rule).
+        // The slot's SoA-index is its SlotIndex (deterministic ID). It carries its own Spawn, so a spawned
+        // summoner summons recursively (bounded by the ceiling/caps). All fixed-point; no RNG.
+        void Activate(int slot, UnitStats spawned, int ownerTeam, Vec2 ownerPos, Vec2 offset)
+        {
+            Fx   sx     = ownerPos.X + offset.X;                 // hoisted — JIT-SHAPE GUARD (no inline ctor arithmetic)
+            Fx   sy     = ownerPos.Y + offset.Y;
+            Vec2 placed = new Vec2(sx, sy).Clamp(p.ArenaW, p.ArenaH);
+            placed      = Free2D.ClampOutOfStructures(placed, sPos, sRadius, sAlive);
+            long mh     = spawned.MaxHp;
+            pos[slot] = placed; team[slot] = ownerTeam; stats[slot] = spawned;
+            hp[slot] = mh; alive[slot] = mh > 0; cooldown[slot] = 0; targetSlot[slot] = -1;
+            kills[slot] = 0; disp[slot] = UnitDisposition.Survived; extSlot[slot] = slot; present[slot] = true;
+            spawnCd[slot] = spawned.Spawn?.FirstSpawnTick ?? 0; spawnedSoFar[slot] = 0;
+        }
 
         int elapsed = p.MaxTicks;
         for (int tick = 0; tick < p.MaxTicks; tick++)
@@ -468,6 +544,30 @@ public static class BattleSim
             // cosmetic draws prove stream separation: never touch the hash (gate 4).
             for (int c = 0; c < setup.CosmeticDrawsPerTick; c++) (cosmetic, _) = Pcg32.Next(cosmetic);
 
+            // 6b — SPAWN (summoning-spec §4/§5): mid-battle summoning, AFTER death + breach (a summoner the
+            // defense killed, or an attacker that breached, this tick is !alive and does not spawn) and BEFORE
+            // the end-check (a freshly-spawned attacker counts as a living attacker ⇒ the wave continues). A
+            // new unit does NOT act on its creation tick: breach/attack/ramp/cooldown-tick already ran, and
+            // `preSpawn` freezes the reserve cursor so this loop never reaches a slot activated this very tick.
+            // Summoners run by ascending SlotIndex — units then structures (summoning-spec §5); each spawn
+            // activates the lowest free reserve slot (ascending, no RNG): the deterministic ID allocation.
+            if (anySummoner)
+            {
+                int preSpawn = nextReserve;
+                for (int i = 0; i < preSpawn; i++)
+                {
+                    if (!alive[i]) continue;
+                    var sp = stats[i].Spawn;
+                    if (sp is not null) RunSummoner(sp, team[i], pos[i], ref spawnCd[i], ref spawnedSoFar[i]);
+                }
+                for (int s = 0; s < m; s++)
+                {
+                    if (!sAlive[s]) continue;
+                    var sp = sSpawn[s];
+                    if (sp is not null) RunSummoner(sp, sTeam[s], sPos[s], ref sSpawnCd[s], ref sSpawnedSoFar[s]);
+                }
+            }
+
             // 7 — END CHECK (wave-defense §11): the battle resolves when the attacking wave is gone — no
             // living AttackerTeam units remain (each was Killed by the defense or Breached on reaching the
             // Capital). No symmetric castle/annihilation rule: defender losses never end the fight, so every
@@ -481,8 +581,12 @@ public static class BattleSim
         var outcome = breaches > 0 ? BattleOutcome.Breached : BattleOutcome.Cleared;
         int life = breaches;
 
-        var fates = ImmutableArray.CreateBuilder<UnitFate>(n);
-        for (int i = 0; i < n; i++)
+        // Fates cover the PRESENT region [0, nextReserve): the initial roster plus every reserve slot ever
+        // activated (ascending SlotIndex). Un-activated reserve slots are NOT units — neither survivor nor
+        // casualty (summoning-spec §6) — so they get no fate. For a non-summoning battle nextReserve == n, so
+        // this is the whole roster exactly as before.
+        var fates = ImmutableArray.CreateBuilder<UnitFate>(nextReserve);
+        for (int i = 0; i < nextReserve; i++)
         {
             long remainingHp = alive[i] ? hp[i] : Math.Max(0, hp[i]);    // hoisted — JIT-SHAPE GUARD (ctor arg)
             fates.Add(new UnitFate(extSlot[i], disp[i], remainingHp, kills[i]));
@@ -497,7 +601,8 @@ public static class BattleSim
 
         var state  = new SimState(pos, hp, cooldown, targetSlot, alive, sPos, sHp, sRadius, sAlive, sim, elapsed);
         var result = new BattleResult(outcome, elapsed, fates.MoveToImmutable(), sFates.MoveToImmutable(), life,
-                                      Hash(pos, hp, cooldown, targetSlot, alive, sHp, sAlive, sim, elapsed));
+                                      Hash(nextReserve, pos, hp, cooldown, targetSlot, alive, spawnCd, spawnedSoFar,
+                                           sHp, sAlive, sSpawnCd, sSpawnedSoFar, sim, elapsed));
         return (result, state);
     }
 
@@ -583,19 +688,32 @@ public static class BattleSim
     }
 
     /// <summary>
-    /// Canonical state hash (spec §3): per unit in ascending SlotIndex — <c>x.Bits, y.Bits, hp, cooldown,
-    /// targetSlot, alive</c>; then per structure in ascending SlotIndex — <c>hp, alive</c>; then
-    /// <c>sim.State, sim.Stream, tick</c>. Explicit LITTLE-ENDIAN (never <c>BitConverter</c>), no map
-    /// iteration. Team / radius / isCastle / cooldown are NOT hashed (immutable inputs, or internal
-    /// deterministic state). <b>With zero structures the structure block is empty, so a unit-only hash is
-    /// byte-identical to the pre-Slice-3 layout</b> — the Slice-1/2 goldens do not move.
+    /// Canonical state hash (spec §3; Slice-6 extension). Per unit in ascending SlotIndex — <c>x.Bits,
+    /// y.Bits, hp, cooldown, targetSlot, alive, spawnCooldown, spawnedSoFar</c>; then per structure in
+    /// ascending SlotIndex — <c>hp, alive, spawnCooldown, spawnedSoFar</c>; then <c>sim.State, sim.Stream,
+    /// tick</c>. Explicit LITTLE-ENDIAN (never <c>BitConverter</c>), no map iteration. Team / radius /
+    /// isCastle / live cooldown are NOT hashed (immutable inputs, or internal deterministic state); the two
+    /// per-summoner fields ARE (summoning-spec §3: they drive future spawns, so they are simulation state —
+    /// they read 0 for every non-summoner, keeping the layout fixed-size).
+    /// <para>
+    /// <paramref name="unitCount"/> is the PRESENT region [0, highWater): the initial roster plus every
+    /// reserve slot ever activated — NOT the full <c>UnitCeiling</c>. A never-activated reserve slot is not a
+    /// unit, so it is excluded; this keeps the hash independent of the ceiling constant while staying
+    /// deterministic (same setup ⇒ same activations ⇒ same region). For a non-summoning battle it equals the
+    /// SoA length, exactly as before. (A documented refinement of summoning-spec §8's "all ceiling slots".)
+    /// <b>With zero structures the structure block is empty</b>, so a unit-only hash still has no structure
+    /// bytes. The Slice-1/2/3 goldens move only by the two new per-unit/-structure fields — a layout re-pin.
+    /// </para>
     /// </summary>
-    internal static string Hash(Vec2[] pos, long[] hp, int[] cooldown, int[] targetSlot, bool[] alive,
-                                long[] sHp, bool[] sAlive, RngState sim, int tick)
+    internal static string Hash(int unitCount,
+                                Vec2[] pos, long[] hp, int[] cooldown, int[] targetSlot, bool[] alive,
+                                int[] spawnCd, int[] spawnedSoFar,
+                                long[] sHp, bool[] sAlive, int[] sSpawnCd, int[] sSpawnedSoFar,
+                                RngState sim, int tick)
     {
-        int n = pos.Length;
+        int n = unitCount;
         int m = sHp.Length;
-        var buf = new byte[n * (8 + 8 + 8 + 4 + 4 + 1) + m * (8 + 1) + 8 + 8 + 4];
+        var buf = new byte[n * (8 + 8 + 8 + 4 + 4 + 1 + 4 + 4) + m * (8 + 1 + 4 + 4) + 8 + 8 + 4];
         int o = 0;
         void W8(long v) { BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(o), v); o += 8; }
         void W4(int v)  { BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(o), v); o += 4; }
@@ -604,11 +722,13 @@ public static class BattleSim
         {
             W8(pos[i].X.Bits); W8(pos[i].Y.Bits); W8(hp[i]); W4(cooldown[i]); W4(targetSlot[i]);
             buf[o++] = (byte)(alive[i] ? 1 : 0);
+            W4(spawnCd[i]); W4(spawnedSoFar[i]);          // Slice-6 per-summoner state (0 for non-summoners)
         }
-        for (int s = 0; s < m; s++)                   // structures: hp, alive (spec §3)
+        for (int s = 0; s < m; s++)                   // structures: hp, alive, + producer state (spec §3)
         {
             W8(sHp[s]);
             buf[o++] = (byte)(sAlive[s] ? 1 : 0);
+            W4(sSpawnCd[s]); W4(sSpawnedSoFar[s]);        // Slice-6 per-producer state (0 for non-producers)
         }
         W8(unchecked((long)sim.State));
         W8(unchecked((long)sim.Stream));

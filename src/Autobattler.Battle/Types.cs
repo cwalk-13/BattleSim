@@ -11,8 +11,8 @@ namespace Autobattler.Battle;
 //   - Projectiles (AttackKind.Projectile behaviour, UnitStats.ProjectileSpeed/SplashRadius use) → Slice 2.
 //   - IMovementStrategy selection via BattleParams.Movement → Slice 4 (Slice 1 runs Free2D inline).
 //   - Sudden-death ramp (BattleParams.SuddenDeathTick) + UnitCeiling enforcement → Slice 5.
-//   - Mid-battle spawning (SpawnSpec on UnitStats/StructureSpec) → Slice 6 (decided IN; see
-//     docs/battlesim-summoning-spec.md). NOT added here.
+//   - Mid-battle spawning (SpawnSpec on UnitStats/StructureSpec) → Slice 6 (DONE; decided IN; see
+//     docs/battlesim-summoning-spec.md).
 //
 // CosmeticDrawsPerTick is a TEST KNOB proving sim/cosmetic stream separation (gate 4); it is dropped
 // once ResolveTraced owns cosmetic draws (rendering phase).
@@ -22,13 +22,34 @@ public enum TargetingRule { NearestSticky }          // v1 (implemented in Slice
 public enum AttackKind    { Melee, Projectile }       // Slice 1 implements Melee; Projectile → Slice 2
 
 /// <summary>
+/// Describes what a summoner produces mid-battle (Slice 6; <c>docs/battlesim-summoning-spec.md</c>). Attach
+/// it to a summoner <see cref="UnitStats.Spawn"/> or a producer <see cref="StructureSpec.Spawn"/> (null = not
+/// a summoner). For v1 it embeds the fully-resolved <see cref="UnitStats"/> of the produced unit
+/// (self-contained — the meta resolves archetype+level+synergies before building the <see cref="BattleSetup"/>,
+/// exactly as for starting units), including that unit's own <c>Spawn</c> if it is itself a summoner (recursive
+/// summoners are allowed, bounded by <see cref="MaxTotal"/> + <c>UnitCeiling</c> + the battle-length guards).
+/// <para>
+/// Cadence (summoning-spec §3/§5): the first spawn fires on tick <see cref="FirstSpawnTick"/> (counting from
+/// the summoner's own creation for a mid-battle spawn), then every <see cref="IntervalTicks"/> ticks, producing
+/// <see cref="CountPerSpawn"/> units each time, up to a per-summoner lifetime cap of <see cref="MaxTotal"/>
+/// (<c>≤ 0</c> ⇒ no per-summoner cap — bounded only by the global <c>UnitCeiling</c>; prefer an explicit cap).
+/// The spawned unit appears at <c>summoner.pos + <see cref="SpawnOffset"/></c> (clamped to the arena and out of
+/// structure footprints), on the summoner's team. All deterministic — no RNG.
+/// </para>
+/// </summary>
+public sealed record SpawnSpec(
+    UnitStats Spawned, int FirstSpawnTick, int IntervalTicks, int CountPerSpawn, int MaxTotal, Vec2 SpawnOffset);
+
+/// <summary>
 /// Per-unit stats, resolved from archetype+level+synergies by the (out-of-scope) seam — the sim treats
 /// them as final and is synergy-agnostic. HP/damage are <see cref="long"/> (roguelike multipliers
 /// overflow <see cref="int"/>). <c>ProjectileSpeed</c>/<c>SplashRadius</c> are consumed in Slice 2.
+/// <c>Spawn</c> (Slice 6, trailing optional) makes the unit a summoner (null = not a summoner).
 /// </summary>
 public sealed record UnitStats(
     long MaxHp, long Atk, int CooldownTicks, Fx Range, Fx Speed,
-    AttackKind Attack, Fx ProjectileSpeed, Fx SplashRadius);
+    AttackKind Attack, Fx ProjectileSpeed, Fx SplashRadius,
+    SpawnSpec? Spawn = null);
 
 /// <summary>
 /// A combatant placed on the field. <c>SlotIndex</c> is the deterministic identity and iteration key;
@@ -52,10 +73,16 @@ public sealed record UnitSpec(
 /// same way: never targeted, never damaged, always standing; set it <c>false</c> for a destructible wall.
 /// <see cref="IsCastle"/> implies indestructible regardless of the flag.
 /// </para>
+/// <para>
+/// <b>Producer structures (Slice 6):</b> a non-null <see cref="Spawn"/> makes the structure a producer
+/// (a barracks / portal) that spawns units on cadence — orthogonal to <see cref="Weapon"/>, so a structure
+/// can be inert, armed, a producer, or armed+producer. A destroyed producer stops spawning; units it already
+/// produced fight on. See <c>docs/battlesim-summoning-spec.md</c>.
+/// </para>
 /// </summary>
 public sealed record StructureSpec(
     int SlotIndex, int Team, Vec2 Pos, Fx Radius, long MaxHp, bool IsCastle, UnitStats? Weapon,
-    bool Indestructible = false);
+    bool Indestructible = false, SpawnSpec? Spawn = null);
 
 /// <summary>
 /// Battle-wide knobs. <c>SuddenDeathTick</c>/<c>UnitCeiling</c> are carried for Slice 5; <c>Movement</c>

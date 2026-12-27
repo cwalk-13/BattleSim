@@ -104,6 +104,30 @@ public class DeterminismGatesTests
             "(a count > 1 means the .NET 10 builder codegen defect resurfaced — see docs/build-log.md \"Fx v2\")");
     }
 
+    // Gate 6 (SUMMONER variant) — the Slice-6 guard. The spawn phase constructs records (the activated unit,
+    // any projectile from a spawned ranged unit) in the same hot tiered loop shape that miscompiled in Slice 2,
+    // so summoning needs its OWN independent-build-one-hash gate. Same discipline as Gate 6: SINGLE-THREADED,
+    // N well past the ~120 tier-up onset, gen-0 churn + forced collections. The summoner setup actually spawns
+    // (producer barracks + a recursive unit summoner), so the spawn path's codegen is exercised every resolve.
+    //
+    // ⚠ MUST STAY SINGLE-THREADED (a Parallel.For would mask the defect — see Gate6) and N well past ~120.
+    [Fact]
+    public void Gate6Summoner_IndependentBuilds_OneHash_SingleThreadedPastWarmup()
+    {
+        const int n = 1000;
+        var hashes = new HashSet<string>();
+        for (int i = 0; i < n; i++)
+        {
+            var setup = Scenarios.MakeSummonerSetup(7);          // independently built, value-identical each time
+            var garbage = new long[8192]; GC.KeepAlive(garbage); // churn gen-0 around the resolve
+            hashes.Add(BattleSim.Resolve(setup).FinalStateHash);
+            if ((i & 15) == 0) GC.Collect();
+        }
+        Assert.True(hashes.Count == 1,
+            $"expected ONE hash over {n} independent single-threaded SUMMONER builds, got {hashes.Count} " +
+            "(> 1 ⇒ a determinism defect in the spawn path or its builder — see docs/build-log.md \"Slice 6\")");
+    }
+
     // --- fresh-process helper: run the Cli as a child process and read back the printed hash ---
 
     private static string RunCliHash(ulong seed)

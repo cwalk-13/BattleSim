@@ -76,6 +76,76 @@ public static class Scenarios
         return new BattleSetup(seed, "ruleset-v0", builder.MoveToImmutable(), structs.MoveToImmutable(), p, cosmetic);
     }
 
+    /// <summary>
+    /// A deterministic SUMMONER setup for the Slice-6 summoner variant of Gate 6 (independent builds → one
+    /// hash). It must actually spawn so the spawn path's tiered hot-loop codegen is exercised; it stays small
+    /// and terminating. Team 0 (defender) owns an indestructible Capital plus a <b>producer barracks</b> that
+    /// summons defender grunts on cadence; team 1 (attacker) is a wave advancing on the Capital, one of whom
+    /// is itself a <b>unit summoner</b> (an attacker that summons more attackers, keeping the wave alive and
+    /// exercising both summoner kinds + recursion). Every <see cref="Fx"/> is EXACT integer math (FromInt /
+    /// FromFraction) and every record-constructor argument is hoisted into a local (JIT-SHAPE GUARD), so each
+    /// independent build is byte-identical under any GC pressure. UnitCeiling 40 gives reserve headroom while
+    /// bounding the pool; the sudden-death ramp + MaxTotal caps guarantee termination.
+    /// </summary>
+    public static BattleSetup MakeSummonerSetup(ulong seed, int ticks = 200)
+    {
+        const int arena = 50;
+        var place = Pcg32.Seed(seed, 7);
+
+        var grunt = new UnitStats(
+            MaxHp: 40, Atk: 8, CooldownTicks: 8,
+            Range: Fx.FromFraction(3, 2), Speed: Fx.FromFraction(1, 2),
+            Attack: AttackKind.Melee, ProjectileSpeed: Fx.Zero, SplashRadius: Fx.Zero);
+
+        // A producer barracks (defender structure) that summons a grunt every 6 ticks, up to 6 total, one tile
+        // below itself. Hoisted ctor args (JIT-SHAPE GUARD).
+        var gruntOffset  = new Vec2(Fx.Zero, Fx.FromInt(1));
+        var barracksSpawn = new SpawnSpec(grunt, FirstSpawnTick: 4, IntervalTicks: 6, CountPerSpawn: 1, MaxTotal: 6, SpawnOffset: gruntOffset);
+
+        // An attacker that summons one more attacker every 8 ticks (MaxTotal 3) — the unit-summoner + recursion
+        // path and a self-sustaining wave the defense must grind down (bounded by caps + the ramp).
+        var reinforcement = new UnitStats(
+            MaxHp: 30, Atk: 6, CooldownTicks: 10,
+            Range: Fx.FromFraction(3, 2), Speed: Fx.FromFraction(1, 2),
+            Attack: AttackKind.Melee, ProjectileSpeed: Fx.Zero, SplashRadius: Fx.Zero);
+        var attackerOffset = new Vec2(Fx.FromInt(1), Fx.Zero);
+        var attackerSpawn  = new SpawnSpec(reinforcement, FirstSpawnTick: 6, IntervalTicks: 8, CountPerSpawn: 1, MaxTotal: 3, SpawnOffset: attackerOffset);
+        var summonerAttacker = reinforcement with { MaxHp = 60, Atk = 10, Spawn = attackerSpawn };
+
+        // 8 attacker units (team 1), randomly placed on the left half, advancing on the defender Capital at the
+        // right edge. The first is the summoner-attacker; the rest are plain. Ctor args hoisted.
+        var builder = ImmutableArray.CreateBuilder<UnitSpec>(8);
+        for (int i = 0; i < 8; i++)
+        {
+            Fx x, y;
+            (place, x) = NextCoord(place, arena / 2);          // left half
+            (place, y) = NextCoord(place, arena);
+            int slot = i;
+            const int team = 1;
+            var pos = new Vec2(x, y);
+            var who = i == 0 ? summonerAttacker : reinforcement;
+            builder.Add(new UnitSpec(slot, team, pos, "attacker", 1, who));
+        }
+
+        // Defender structures: an indestructible Capital (the breach objective) + the producer barracks.
+        var structs = ImmutableArray.CreateBuilder<StructureSpec>(2);
+        var capitalPos  = new Vec2(Fx.FromInt(arena - 3), Fx.FromInt(arena / 2));
+        var barracksPos = new Vec2(Fx.FromInt(arena - 6), Fx.FromInt(arena / 2));
+        Fx  capitalR    = Fx.FromInt(3);
+        Fx  barracksR   = Fx.FromInt(1);
+        structs.Add(new StructureSpec(0, 0, capitalPos, capitalR, 1, IsCastle: true, Weapon: null));
+        structs.Add(new StructureSpec(1, 0, barracksPos, barracksR, 500, IsCastle: false, Weapon: null,
+                                      Indestructible: false, Spawn: barracksSpawn));
+
+        var p = new BattleParams(
+            TickHz: 20, MaxTicks: ticks, SuddenDeathTick: 120,
+            ArenaW: Fx.FromInt(arena), ArenaH: Fx.FromInt(arena), UnitCeiling: 40,
+            Movement: MovementModel.Free2D, Targeting: TargetingRule.NearestSticky, RetargetEveryTicks: 5,
+            DamageVariancePct: 0);                               // variance OFF ⇒ deterministic-from-stats
+
+        return new BattleSetup(seed, "ruleset-v0", builder.MoveToImmutable(), structs.MoveToImmutable(), p);
+    }
+
     // (v / 2^32) · scale as an exact fixed-point Fx — pure integer math (no double), so placement is
     // byte-reproducible on every independent build. v ∈ [0, 2^32) ⇒ coordinate ∈ [0, scale).
     private static (RngState, Fx) NextCoord(RngState s, int scale)

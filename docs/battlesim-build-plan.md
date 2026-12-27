@@ -176,7 +176,15 @@ guards (soft cap → sudden-death ramp → hard cap); `UnitCeiling` enforcement;
 extended to ranged once the projectile list is fixed); the BenchmarkDotNet baseline + scaling-shape assertion
 are recorded; scale fuzz green; gates green at scale; CLI resolves a JSON setup to a JSON result.
 
-## Slice 6 — Mid-battle spawning (only if decided in scope; see spec §14)
+## Slice 6 — Mid-battle spawning (decided IN; see spec §14 + `docs/battlesim-summoning-spec.md`)
+
+> **Status — landed 2026-12-26, green & reviewed.** `SpawnSpec? Spawn` on `UnitStats` / `StructureSpec`; the
+> `UnitCeiling`-sized reserve pool (allocated when a summoner is present) activated lowest-free-`SlotIndex`
+> first; the §4 spawn phase (after death/breach, before end-check; units then structures, ascending; a unit
+> spawned this tick doesn't act until next); per-summoner `spawnCooldown` / `spawnedSoFar` hashed; the
+> exclude-reserve invariant; and the summoner Gate 6. `SummoningTests` (5 exact-assert scenarios), the
+> recursive-summoner fuzz, and the extended `HashTests` pass; **all 3 goldens re-pinned** (pure layout move —
+> the two new 0-valued spawn fields). 99 tests, all 7 gates green. See `docs/build-log.md` → "Slice 6".
 
 **Deliverable:** deterministic spawn (append at the next free `SlotIndex` in a fixed order); producer/summoner
 behavior on units/structures.
