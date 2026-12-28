@@ -11,7 +11,15 @@
        public types. The package id matches the assembly/root namespace so a consumer's `using` lines up. -->
   <PropertyGroup>
     <PackageId>Autobattler.Battle</PackageId>
-    <Version>1.0.0</Version>
+    <!-- 1.1.0 — additive: the eyes-only BattleSim.ResolveTraced(setup) → BattleReplay trace/replay API
+         (per-tick positional frames + a Fired/Hit/Died/Breached/Spawned event stream, rendering-only). It
+         is the ONE authoritative Resolve loop with a read-only recorder bolted on, so it changes NO sim
+         behaviour, NO hash layout, and NO existing public type. The leaderboard bucket key
+         (DefinitionHash, RulesetHash, simVersion) MUST NOT split across this minor bump: v1.0.0 and v1.1.0
+         are hash-IDENTICAL for the same BattleSetup — the unchanged goldens + the TracedEquivalence gate are
+         the proof. The sim-version / hash-identity tag tracks the hash layout + combat, not this package
+         version; a future hash-layout change is what bumps that tag, never a packaging/API-additive release. -->
+    <Version>1.1.0</Version>
     <Authors>cwalk-13</Authors>
     <Product>BattleSim</Product>
     <Copyright>Copyright (c) 2026 cwalk-13</Copyright>

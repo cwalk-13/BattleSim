@@ -335,17 +335,58 @@ public sealed record BattleResult(
 
 // ---- the sim ----
 public static class BattleSim {
+    public const int CombatContractVersion = 1;                    // COMBAT/hash-contract tag — NOT the package SemVer;
+                                                                   // bumps iff a golden re-pins (§12). A consumer reads it
+                                                                   // for its Verify scope check + leaderboard bucket key.
     public static BattleResult Resolve(BattleSetup setup);         // authoritative; headless; alloc-light
-    public static BattleReplay ResolveTraced(BattleSetup setup);   // + per-tick frames — RENDERING ONLY
+    public static BattleReplay ResolveTraced(BattleSetup setup);   // + per-tick frames + events — RENDERING ONLY
 }
 
-// Rendering-only; derived from Resolve; never feeds the authoritative path.
-public sealed record BattleReplay(BattleResult Result, ImmutableArray<TickFrame> Frames);
+// Rendering-only; derived from the ONE Resolve loop (a read-only recorder bolted on — NOT a second sim);
+// never feeds the authoritative path. Realized in v1.1.0 (src/Autobattler.Battle/Replay.cs); the sketch below
+// is the shipped shape (frames are a columnar SoA + a prefix-sum view, not an array of per-frame structs).
+public sealed record BattleReplay(
+    BattleResult Result,                   // the ONLY authoritative / verifiable part — byte-identical to Resolve(setup)
+    ReplayHeader Header,                   // self-describing: ReplayFormatVersion, FrameCount == 1 + TicksElapsed, arena, …
+    ReplayColumns Columns,                 // one flat SoA allocation set backing every frame
+    ImmutableArray<TickFrame> Frames,      // lightweight views into Columns (frame 0 = opening; frame t+1 = after sim tick t)
+    ImmutableArray<ReplayEvent> Events);
+
+public sealed record ReplayHeader(                        // self-describing; ReplayFormatVersion is INDEPENDENT of
+    int ReplayFormatVersion, int FrameCount,             // the sim/hash version (eyes-only ⇒ never affects verification)
+    int TicksElapsed, int TickHz, float ArenaW, float ArenaH,
+    int UnitCeiling, int StructureCount, string FinalStateHash);
+
+public sealed class ReplayColumns {                      // one flat SoA allocation set for ALL frames (not array-per-frame)
+    // Per-frame unit columns, indexed via FrameOffset (a prefix sum): frame t owns [FrameOffset[t], FrameOffset[t+1]).
+    // Each frame records only that tick's PRESENT region [0, highWater) (exclude-reserve); dead/breached units remain
+    // with alive=false. UnitSlot / UnitX / UnitY / UnitHp / UnitFlags(bit0 alive, bit1 team). Structure layout is
+    // static (one entry each); only StructHp / StructAlive vary per frame (indexed frame*StructureCount + s).
+}
+public readonly struct TickFrame {                       // a lightweight VIEW into ReplayColumns for one tick
+    public int Tick { get; }                             // frame 0 = opening formation; frame t+1 = settled state after tick t
+    public int UnitCount { get; }                        // Slot(k)/X(k)/Y(k)/Hp(k)/Alive(k)/Team(k); StructHp(s)/StructAlive(s)
+}
+
+// A cosmetic event, tagged with the 0-based tick it occurred in (between Frames[Tick] and Frames[Tick+1]).
+[Flags] public enum ReplayActorFlags : byte { None = 0, AIsStructure = 1, BIsStructure = 2 }
+public enum ReplayEventKind : byte { Fired, Hit, Died, Breached, Spawned }
+public readonly record struct ReplayEvent(
+    int Tick, ReplayEventKind Kind, ReplayActorFlags Flags,   // Flags: which of A/B is a structure
+    int A, int B, float X, float Y, long Amount);             // positions are f32 RENDER values
 ```
 
-**Cosmetic event stream:** `ResolveTraced` emits per-tick cosmetic events (Fired / Hit / Died / Spawned) drawn
-from the *cosmetic* PRNG stream for the view's juice. They are **eyes-only**, derived output; they never feed
-back into the sim and are absent from `Resolve` and the hash.
+**Event stream:** `ResolveTraced` emits per-tick events (Fired / Hit / Died / **Breached** / Spawned). They
+are **eyes-only**, derived output — recorded from **sim-derived facts only** (the recorder draws from **no**
+PRNG, neither the sim nor the cosmetic stream), so they never feed back into the sim and are absent from
+`Resolve` and the hash. The count of `Breached` events equals `BattleResult.PlayerLifeDamage` — a free
+cross-check for the renderer. (Positions are f32 render values, converted from `Fx` only at the recorder
+boundary; only `BattleReplay.Result` is ever authoritative or verifiable.)
+
+> **`CosmeticDrawsPerTick` is retained** (reconciles an earlier draft that said it "is dropped once
+> `ResolveTraced` owns cosmetic draws"). The trace draws from no PRNG, so it does not subsume that knob, and
+> determinism Gate 4 (cosmetic-stream separation) depends on it. Any *randomized* client-side flourish a
+> renderer wants must draw from the **cosmetic** stream in the client — never inside `Resolve` / `ResolveCore`.
 
 ## 11. Outcome rules — asymmetric wave-defense (reconciled v1.4; `docs/9-kings-reference.md` §B.1)
 
@@ -406,6 +447,12 @@ Plus a fuzz asserting **no crash / no `NaN` / always terminates within the hard 
 must produce the identical hash to the O(n²) reference). **Hash-stability is a gate on every change** — if a
 combat tweak changes a hash, that's expected, but it must still be *stable*, and golden hashes are re-pinned
 deliberately, never silently.
+
+Also permanent (v1.1.0): a **trace/replay equivalence gate** (`ResolveTraced(setup).Result` byte-identical to
+`Resolve(setup)` across the goldens + the fuzz corpus — the proof the trace is a read-only side output, §10),
+and a **combat-contract-version guard** binding `BattleSim.CombatContractVersion` to the golden set via an
+append-only ledger, so the const bumps **iff** a golden re-pins (the "combat identity, not package version"
+rule — trace-replay-plan §6 addendum).
 
 ## 13. Build order
 
