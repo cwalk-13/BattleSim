@@ -74,4 +74,32 @@ public class GoldenHashTests
     [Fact]
     public void CapitalBreach_GoldenHash_Stable() =>
         Assert.Equal(CapitalBreachGolden, BattleSim.Resolve(CapitalBreach()).FinalStateHash);
+
+    // -------------------------------------------------------------------------------------------------------
+    //  Combat-contract-version guard (trace-replay-plan §6 addendum). BattleSim.CombatContractVersion is a
+    //  downstream consumer's COMBAT-identity tag — separate from the package SemVer — so it must bump IFF the
+    //  combat/hash contract changes, i.e. iff a golden re-pins. This guard makes that mechanical.
+    //
+    //  The ledger is APPEND-ONLY, one row per combat-rev, each pinning the golden set that rev produces (never
+    //  edit a past row — same discipline as the build log). The guard asserts (a) CombatContractVersion equals
+    //  the HEAD row's rev and (b) the head row's goldens still reproduce live. So a real combat change moves a
+    //  live hash ⇒ (b) reddens ⇒ the only correct fix is to APPEND a new (rev+1, newGoldens) row ⇒ the head rev
+    //  rises ⇒ (a) then forces CombatContractVersion to be bumped in lockstep. Conversely, bumping the const
+    //  without appending a row reddens (a). That is the "bump iff goldens re-pin" rule with teeth.
+    // -------------------------------------------------------------------------------------------------------
+    private static readonly (int Rev, string OneVsOne, string MutualKill, string CapitalBreach)[] ContractLedger =
+    {
+        (1, OneVsOneGolden, MutualKillGolden, CapitalBreachGolden),   // combat-rev 1 — the v1.0.0 / v1.1.0 contract
+    };
+
+    [Fact]
+    public void CombatContractVersion_MatchesLedgerHead_AndLedgerReproduces()
+    {
+        var head = ContractLedger[^1];
+        int declaredRev = BattleSim.CombatContractVersion;        // via a local (not a bare const) so xUnit2000 stays quiet
+        Assert.Equal(head.Rev, declaredRev);                                                  // const == latest combat-rev
+        Assert.Equal(head.OneVsOne, BattleSim.Resolve(OneVsOne()).FinalStateHash);            // head row still the live
+        Assert.Equal(head.MutualKill, BattleSim.Resolve(MutualKill()).FinalStateHash);        // combat identity — a combat
+        Assert.Equal(head.CapitalBreach, BattleSim.Resolve(CapitalBreach()).FinalStateHash);  // change forces a new row
+    }
 }

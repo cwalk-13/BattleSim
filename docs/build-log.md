@@ -1214,3 +1214,136 @@ all these non-summoner fields; outcomes byte-identical, still asserted in Combat
 failed, 0 skipped**, ~8 s; determinism-gate filter run **5×, 0 flakes**; the summoner setup.json also resolved
 end-to-end through the `resolve` CLI (2 units → 5 fates, `Cleared`). Local, 2026-12-26, ARM64 macOS / .NET 10.
 **Not committed** — left in the working tree for review.
+
+---
+
+## Trace / replay (v1.1.0) — eyes-only `ResolveTraced`    (2026-12-27, green & reviewed)
+
+> Not a numbered slice (0–6 are all built). An **additive, locked minor release** that adds the rendering-only
+> trace/replay API the spec §10 and `docs/trace-replay-plan.md` anticipated. Built strictly as *the one
+> authoritative `Resolve` loop with a read-only recorder bolted on* — not a second simulation. Plan reviewed
+> and approved before build; built to the approved §8 build order.
+
+**Summary.** Added `BattleSim.ResolveTraced(setup) → BattleReplay`: it runs the ONE `Resolve` loop and hands
+back, alongside the normal `BattleResult`, per-tick positional frames (columnar SoA) plus a
+Fired/Hit/Died/Breached/Spawned cosmetic event stream — a pure additive side output that never feeds the sim,
+never draws a PRNG, and never enters any hash. `ResolveTraced(setup).Result` is **byte-identical** to
+`Resolve(setup)`; the new TracedEquivalence gate proves it across the goldens + the fuzz corpus.
+
+**Files added / changed.**
+- library (`src/Autobattler.Battle/`):
+  - `Replay.cs` — **new.** All trace types + the recorder seam (public API + internal recorders).
+  - `BattleSim.cs` — the ~540-line loop body was renamed to the generic `ResolveCore<TRec>(…, ref TRec rec)
+    where TRec : struct, IBattleRecorder`; `Resolve` / `ResolveWithState` are now thin `NullRecorder`
+    wrappers and `ResolveTraced` is a `FrameRecorder` wrapper. Read-only `rec.*` hooks were inserted at the
+    §2 insertion points (initial + per-tick frame; melee/projectile/tower Fired+Hit; AoE grid/naive/struct
+    Hit; unit/struct Died; Breached; Spawned). **No reordering, no state writes, no RNG, no control-flow
+    change**; the local functions `RunSummoner` / `Activate` are byte-unchanged (Spawned is recorded at the
+    call site from the `before`→`nextReserve` range).
+  - `Autobattler.Battle.csproj` — `<Version>` 1.0.0 → **1.1.0** (SemVer minor, additive), with a comment
+    pinning the v1.0.0 ≡ v1.1.0 hash-identity coupling.
+- tests (`tests/Autobattler.Battle.Tests/`): `TracedEquivalenceTests.cs` — **new**, the §5 equivalence gate.
+- docs: `docs/trace-replay-plan.md` (the approved plan, added earlier this session); `docs/battlesim-spec.md`
+  §10 extended with the realized shapes + the `CosmeticDrawsPerTick` reconciliation (see Decisions).
+
+**Types & public API added / changed.** All **additive** — no existing public type changed.
+- `BattleSim.ResolveTraced(BattleSetup) → BattleReplay` (new public entry; `Resolve` unchanged).
+- `public const int BattleSim.CombatContractVersion = 1` — the downstream COMBAT-identity tag (trace-replay
+  §6 addendum), SEPARATE from the package SemVer `<Version>`. A bare monotonic integer (never a SemVer
+  string) so it can't be re-conflated with packaging. Started at `1` = the v1.0.0 combat contract; v1.1.0 is
+  hash-identical, so it stays `1` (adding the const moved no golden). A consumer reads it for its
+  second-process Verify scope check and as a leaderboard bucket-key component
+  (`(DefinitionHash, RulesetHash, CombatContractVersion)`), instead of the assembly version — so a
+  hash-identical minor bump no longer splits buckets / breaks its pinned golden.
+- `BattleReplay(BattleResult Result, ReplayHeader Header, ReplayColumns Columns,
+  ImmutableArray<TickFrame> Frames, ImmutableArray<ReplayEvent> Events)` — `Result` is the ONLY authoritative
+  / verifiable part; everything else is eyes-only render data.
+- `ReplayHeader` (self-describing: `ReplayFormatVersion` = 1, independent of the sim/hash version; `FrameCount
+  == 1 + TicksElapsed`; arena/ceiling/structure-count/final-hash).
+- `ReplayColumns` (one flat SoA allocation set for all frames: unit columns indexed by a `FrameOffset` prefix
+  sum over each tick's present region `[0, highWater)`; static structure layout + per-frame struct hp/alive).
+- `TickFrame` (lightweight view into `ReplayColumns`: frame 0 = opening formation, frame `t+1` = settled state
+  after sim tick `t`; dead/breached units stay present with `Alive` false).
+- `ReplayEvent(int Tick, ReplayEventKind Kind, ReplayActorFlags Flags, int A, int B, float X, float Y,
+  long Amount)`; `enum ReplayEventKind { Fired, Hit, Died, Breached, Spawned }`;
+  `[Flags] enum ReplayActorFlags { None, AIsStructure, BIsStructure }`.
+- internal seam: `interface IBattleRecorder`, `struct NullRecorder` (empty ⇒ inlines away on the `Resolve`
+  path), `struct FrameRecorder` (the real recorder; a struct holding List buffers, passed by `ref`).
+
+**Tests added** (+5 `TracedEquivalenceTests` facts + 1 `GoldenHashTests` guard ⇒ **105 total**):
+- `Goldens_TracedResult_ByteIdentical_And_StillPinned` — all 3 goldens: traced `Result` byte-equal to
+  `Resolve`, AND the traced hash still equals the pinned golden constant (duplicated from GoldenHashTests as a
+  tripwire).
+- `MeleeCrowdCorpus_TracedResult_ByteIdentical` — the Gate-3 corpus `MakeSetup(1000+i)`, i 0..499.
+- `SummonerCorpus_TracedResult_ByteIdentical` — `MakeSummonerSetup(seed)`, seed 0..39 (spawn/recursion path).
+- `RangedAoEFuzzCorpus_TracedResult_ByteIdentical` — 250 seeds of a mixed melee/ranged/AoE + armed-tower +
+  castle fuzz (so the Fired / projectile-resolve Hit / AoE Hit / tower hooks are actually exercised;
+  MakeSetup & MakeSummonerSetup are melee-only).
+- `TracedPath_IsReproducible` — two traces of one setup yield identical results.
+- `GoldenHashTests.CombatContractVersion_MatchesLedgerHead_AndLedgerReproduces` — the §12-family guard for the
+  combat-contract const. An APPEND-ONLY `ContractLedger` (one row per combat-rev, each pinning the golden set
+  that rev produced) binds `CombatContractVersion` to the goldens: the guard asserts the const == the head
+  row's rev AND the head row's goldens reproduce live. A real combat change moves a live golden ⇒ the only fix
+  is appending a new `(rev+1, newGoldens)` row ⇒ the const must bump in lockstep; bumping the const without a
+  new row reddens. That is the "bump iff a golden re-pins" rule, mechanically enforced.
+- The equivalence assert compares the **full** `BattleResult` field-by-field (hash, outcome, ticks, breach
+  count, and every `UnitFate` / `StructureFate` — record `==` is reference-based for the `ImmutableArray`
+  fields, so they are walked). Plus eyes-only sanity: `FrameCount == 1 + TicksElapsed`, `Frames.Length ==
+  FrameCount`, header hash == result hash, every `Event.Tick ∈ [0, TicksElapsed)`, and **#Breached events ==
+  PlayerLifeDamage** (the renderer's free cross-check).
+
+**Determinism & hashes.** All 7 determinism gates + both invariant fuzzes **green, unchanged**. **No golden
+re-pin and NO hash-layout change** — the 3 goldens (`e914…d325`, `36a2…ba8a`, `7472…f11e`) are byte-identical
+to the Slice-6 values, which is the hard proof that `ResolveCore<NullRecorder>` is codegen/behaviour-identical
+to the pre-change loop. The trace is absent from `Resolve` and from every hashed field, so the v1.0.0 ≡ v1.1.0
+hash-identity (the leaderboard bucket key `(DefinitionHash, RulesetHash, simVersion)` must not split on a minor
+bump) holds. The sim-version / hash-identity tag stays tied to the hash layout + combat, not the package
+version.
+
+**Decisions & deviations** (from the approved plan's answered open questions):
+- **O1** — kept the only public resolve surface as `Resolve → BattleResult` plus the new `ResolveTraced →
+  BattleReplay`; `ResolveWithState` / `SimState` stay internal (not exposed).
+- **O2** — shipped BOTH per-tick positional frames AND the event stream in 1.1.0.
+- **O3** — `CosmeticDrawsPerTick` is **kept**, NOT dropped. The stale spec §10/Types.cs note ("dropped once
+  ResolveTraced owns cosmetic draws") was reconciled: the trace draws from NO PRNG and Gate 4 depends on the
+  knob, so it stays. (Types.cs comment left as-is for now; spec §10 note corrected — see below.)
+- **O4/O6** — the recorder records sim-derived facts only; positions are f32 **render** values (converted from
+  `Fx` only at the recorder boundary). Only `.Result` is authoritative / verified.
+- **O5** — no persisted replay format, serializer, or `trace` CLI in 1.1.0; in-process hand-back only.
+  `ReplayFormatVersion` = 1 is forward-room, deliberately independent of the sim/hash version.
+- §3A generic-struct recorder used (the approved structuring); §3B nullable fallback not needed.
+- **§6 addendum — combat-contract version.** Exposed `BattleSim.CombatContractVersion` (public `const int`,
+  value `1`) so a downstream consumer tags combat identity by the COMBAT/hash contract, not the package
+  assembly version. Host chosen: the `BattleSim` static class (the obvious discovery point next to `Resolve`);
+  no dedicated type — the existing surface didn't warrant one. Type is a bare monotonic `int` (not SemVer, not
+  a string) per the "can't be re-conflated with packaging" requirement. Hash-neutral: it is a compile-time
+  constant, read by nobody in the sim path, so no golden moved. Bump discipline wired into the §12 gate family
+  via the append-only `ContractLedger` guard (above).
+
+**Gotchas.**
+- The **JIT-SHAPE GUARD** applies inside every hook: no inline arithmetic as a ctor/method arg in the hot loop
+  (e.g. flag bytes and `frame*StructureCount + s` indices are hoisted). `NullRecorder` must stay an **empty**
+  struct so its hooks inline to nothing — adding a field would regress the per-tick zero-alloc gate on the
+  `Resolve` path.
+- Frame cadence: `rec.Frame` is called once before the loop (opening) and once at the END of each tick body
+  (line ~633, before the end-check), so a terminal tick is still captured ⇒ `FrameCount == 1 + TicksElapsed`
+  exactly, in both the early-break and full-length cases.
+- `FrameRecorder` is a `struct` holding reference buffers, passed by `ref` through `ResolveCore` so its frame
+  counter persists across hook calls — do not copy it by value mid-loop.
+
+**For the next slice / follow-ups (deferred, not built here).**
+- A **persisted** replay format + (de)serializer + a `trace setup.json replay.bin` CLI, with its own
+  on-disk-format version — only if a renderer/tool needs replays across processes (O5).
+- Client-side cosmetic flourish (extra non-sim draws for a renderer) is deferred and must live in the
+  client, never in `ResolveCore` (O4).
+- The delta/keyframe or f32-quantized frame fallbacks in plan §4 are unneeded at current scale (worst case
+  ~3–8 MiB); revisit only if a very long × ceiling-full battle makes the columnar frames heavy.
+- Tidy-up: the `CosmeticDrawsPerTick` comment in `Types.cs` still says it "is dropped once ResolveTraced owns
+  cosmetic draws" — now known false (O3). Left untouched to avoid a type-file churn this release; correct it
+  when that file is next edited.
+
+**Verified by.** `dotnet build -c Release` → clean, **0 warnings / 0 errors**. `dotnet test -c Release
+--no-build` → **105 passed, 0 failed, 0 skipped**, ~9 s (the 99 prior tests incl. all 7 determinism gates +
+the 3 unchanged goldens, plus the 5 new TracedEquivalence facts + the combat-contract-version guard). Local,
+2026-12-27, ARM64 macOS / .NET 10.
+**Not committed** — left in the working tree for review.

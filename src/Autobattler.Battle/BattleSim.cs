@@ -23,6 +23,24 @@ namespace Autobattler.Battle;
 /// </remarks>
 public static class BattleSim
 {
+    /// <summary>
+    /// The COMBAT / HASH contract revision — a downstream consumer's combat-identity tag. It is the scope check
+    /// a second-process <c>Verify</c> compares, and a component of a leaderboard bucket key
+    /// (<c>(DefinitionHash, RulesetHash, CombatContractVersion)</c>) — so it must track the COMBAT contract,
+    /// NOT this package's SemVer <c>&lt;Version&gt;</c>. A hash-identical packaging/API-additive release (e.g.
+    /// 1.0.0 → 1.1.0, which added the eyes-only <see cref="ResolveTraced"/> and moved no golden) leaves this
+    /// UNCHANGED, so it never splits a consumer's buckets or breaks a pinned golden for a change that doesn't
+    /// touch combat.
+    /// <para>
+    /// Deliberately a bare monotonic integer ("combat-rev"), never a SemVer string, so it cannot be
+    /// re-conflated with the package version. <b>Bump rule</b> (tied to the golden-hash discipline, enforced by
+    /// <c>GoldenHashTests.CombatContractVersion_MatchesLedgerHead_AndLedgerReproduces</c>): a change that
+    /// re-pins ANY golden hash bumps this by one; a change that re-pins no golden MUST leave it unchanged. It
+    /// started at <c>1</c> = the v1.0.0 combat contract, and v1.1.0 is hash-identical to v1.0.0.
+    /// </para>
+    /// </summary>
+    public const int CombatContractVersion = 1;
+
     // Wave-defense roles (spec §11, reference §B.1): the battle is asymmetric. Team A (0) is the DEFENDER /
     // "the player" — it owns the Capital and loses a life per breach. Team B (1) is the attacking WAVE — its
     // units advance toward the Capital and breach it on arrival. Hardcoded for v1 (a future general-sim config
@@ -42,6 +60,21 @@ public static class BattleSim
     // repro/dotnet10-jit-ctor-arg-corruption/ and docs/build-log.md ("Fx v2" entry).
     // FUTURE META / SEAM CODE: keep arithmetic out of ctor/method args in tiered hot loops — hoist first.
     public static BattleResult Resolve(BattleSetup setup) => ResolveWithState(setup, GridMode.Auto).Result;
+
+    /// <summary>
+    /// Resolve and ALSO record an eyes-only, per-tick <see cref="BattleReplay"/> for rendering (spec §10). It
+    /// runs the ONE authoritative loop (<see cref="ResolveCore{TRec}"/>) with a <see cref="FrameRecorder"/>
+    /// bolted on — same code path, same order of operations, same <see cref="GridMode.Auto"/> as
+    /// <see cref="Resolve"/> — so <c>ResolveTraced(setup).Result</c> is byte-identical to <see cref="Resolve"/>
+    /// (same <c>FinalStateHash</c> + <c>PlayerLifeDamage</c>; pinned by <c>TracedEquivalenceTests</c>). The
+    /// frames/events are a pure additive side output: they never enter the hash and never feed the sim.
+    /// </summary>
+    public static BattleReplay ResolveTraced(BattleSetup setup)
+    {
+        var rec = new FrameRecorder(setup);
+        var (result, _) = ResolveCore(setup, GridMode.Auto, ref rec);
+        return rec.ToReplay(result, setup);
+    }
 
     /// <summary>Resolve and also hand back the final SoA state — used by the no-NaN invariant fuzz and hash tests.</summary>
     internal static (BattleResult Result, SimState State) ResolveWithState(BattleSetup setup)
@@ -68,6 +101,21 @@ public static class BattleSim
     /// <see cref="GridMode.ForceNaive"/> and <see cref="GridMode.ForceGrid"/> on one setup and asserts a
     /// byte-identical <c>FinalStateHash</c> — the grid is a performance change only.</summary>
     internal static (BattleResult Result, SimState State) ResolveWithState(BattleSetup setup, GridMode mode)
+    {
+        var rec = default(NullRecorder);
+        return ResolveCore(setup, mode, ref rec);
+    }
+
+    /// <summary>
+    /// The one authoritative resolve loop (spec §4), generic over a struct <typeparamref name="TRec"/> recorder
+    /// so the trace is a pure additive side output: with <see cref="NullRecorder"/> every <c>rec.*</c> hook
+    /// inlines away (so <see cref="Resolve"/>'s codegen is unchanged — the goldens + the per-tick zero-alloc
+    /// gate are the proof); with <see cref="FrameRecorder"/> the SAME loop also records per-tick frames +
+    /// cosmetic events. Every hook is read-only — it never mutates sim state, draws RNG, or changes control
+    /// flow (insertion points: <c>docs/trace-replay-plan.md</c> §2).
+    /// </summary>
+    private static (BattleResult Result, SimState State) ResolveCore<TRec>(BattleSetup setup, GridMode mode, ref TRec rec)
+        where TRec : struct, IBattleRecorder
     {
         var p = setup.Params;
         int requested = setup.Units.Length;
@@ -245,6 +293,13 @@ public static class BattleSim
             spawnCd[slot] = spawned.Spawn?.FirstSpawnTick ?? 0; spawnedSoFar[slot] = 0;
         }
 
+        // --- TRACE (eyes-only, spec §10): static structure layout + the opening formation (frame 0). The
+        // recorder is read-only; with NullRecorder these calls inline away ⇒ the authoritative path is
+        // byte-unchanged (proven by the goldens + the per-tick zero-alloc gate + TracedEquivalenceTests).
+        rec.Begin(p.TickHz, p.ArenaW, p.ArenaH, ceiling,
+                  sPos, sRadius, sTeam, sIsCastle, sInvuln, sWeapon, sExtSlot, m);
+        rec.Frame(pos, hp, alive, team, extSlot, nextReserve, sHp, sAlive, m);
+
         int elapsed = p.MaxTicks;
         for (int tick = 0; tick < p.MaxTicks; tick++)
         {
@@ -342,11 +397,13 @@ public static class BattleSim
                     if (tgtStruct)
                     {
                         sPending[ti] += dmg;                             // structures carry no kill credit
+                        rec.Hit(tick, ti, true, i, false, dmg, sPos[ti]);   // TRACE (eyes-only)
                     }
                     else
                     {
                         pending[ti] += dmg;
                         if (dmg > 0 && killer[ti] < 0) killer[ti] = i;   // lowest-slot hitter of the lethal tick
+                        rec.Hit(tick, ti, false, i, false, dmg, pos[ti]);   // TRACE (eyes-only)
                     }
                 }
                 else // AttackKind.Projectile — arrival tick = ceil(distance / projectileSpeed / dt), §8.
@@ -358,6 +415,7 @@ public static class BattleSim
                         : CeilToInt(Fx.Sqrt((tgtPos - pos[i]).LenSq) / ps * Fx.FromInt(p.TickHz));
                     int arrivalTick = tick + fly;                        // hoisted — JIT-SHAPE GUARD (ctor arg)
                     projectiles.Add(new Projectile(i, ti, dmg, arrivalTick, false, tgtStruct));
+                    rec.Fired(tick, i, false, ti, tgtStruct, arrivalTick, pos[i]);   // TRACE (eyes-only)
                 }
                 cooldown[i] = stats[i].CooldownTicks;                    // reset on fire (spec §8)
             }
@@ -380,6 +438,7 @@ public static class BattleSim
                 if (w.Attack == AttackKind.Melee)
                 {
                     pending[t] += twDmg;                                 // contact damage; no kill credit
+                    rec.Hit(tick, t, false, s, true, twDmg, pos[t]);     // TRACE (eyes-only)
                 }
                 else
                 {
@@ -389,6 +448,7 @@ public static class BattleSim
                         : CeilToInt(Fx.Sqrt((pos[t] - sPos[s]).LenSq) / ps * Fx.FromInt(p.TickHz));
                     int arrivalTick = tick + fly;                        // hoisted — JIT-SHAPE GUARD (ctor arg)
                     projectiles.Add(new Projectile(s, t, twDmg, arrivalTick, true, false));
+                    rec.Fired(tick, s, true, t, false, arrivalTick, sPos[s]);   // TRACE (eyes-only)
                 }
                 sCooldown[s] = w.CooldownTicks;
             }
@@ -419,11 +479,13 @@ public static class BattleSim
                     if (pr.TargetStructure)
                     {
                         sPending[pr.Target] += pr.Damage;            // point damage to a structure
+                        rec.Hit(tick, pr.Target, true, pr.Shooter, pr.ShooterStructure, pr.Damage, sPos[pr.Target]);
                     }
                     else
                     {
                         pending[pr.Target] += pr.Damage;             // point damage to a unit
                         if (credits && pr.Damage > 0 && killer[pr.Target] < 0) killer[pr.Target] = pr.Shooter;
+                        rec.Hit(tick, pr.Target, false, pr.Shooter, pr.ShooterStructure, pr.Damage, pos[pr.Target]);
                     }
                 }
                 else
@@ -442,6 +504,7 @@ public static class BattleSim
                             if (!WithinRadius(center, pos[e], splash)) continue;
                             pending[e] += pr.Damage;
                             if (credits && pr.Damage > 0 && killer[e] < 0) killer[e] = pr.Shooter;
+                            rec.Hit(tick, e, false, pr.Shooter, pr.ShooterStructure, pr.Damage, pos[e]);
                         }
                     }
                     else
@@ -452,6 +515,7 @@ public static class BattleSim
                             if (!WithinRadius(center, pos[e], splash)) continue;
                             pending[e] += pr.Damage;
                             if (credits && pr.Damage > 0 && killer[e] < 0) killer[e] = pr.Shooter;
+                            rec.Hit(tick, e, false, pr.Shooter, pr.ShooterStructure, pr.Damage, pos[e]);
                         }
                     }
                     for (int es = 0; es < m; es++)                            // structures stay naive (m is small)
@@ -459,6 +523,7 @@ public static class BattleSim
                         if (!sAlive[es] || sInvuln[es] || sTeam[es] == st) continue;   // invulnerable structures take no splash
                         if (!WithinRadius(center, sPos[es], splash)) continue;
                         sPending[es] += pr.Damage;
+                        rec.Hit(tick, es, true, pr.Shooter, pr.ShooterStructure, pr.Damage, sPos[es]);
                     }
                 }
             }
@@ -506,6 +571,7 @@ public static class BattleSim
                     alive[i] = false;
                     disp[i]  = UnitDisposition.Killed;               // combat death — the defense working
                     if (killer[i] >= 0) kills[killer[i]]++;
+                    rec.Died(tick, i, false, killer[i], pos[i]);     // TRACE (eyes-only)
                 }
             }
             // structures take their pending damage against the same tick-start snapshot (sHp written ONLY here,
@@ -516,7 +582,7 @@ public static class BattleSim
             {
                 if (!sAlive[s] || sInvuln[s] || sPending[s] == 0) continue;
                 sHp[s] -= sPending[s];
-                if (sHp[s] <= 0) sAlive[s] = false;
+                if (sHp[s] <= 0) { sAlive[s] = false; rec.Died(tick, s, true, -1, sPos[s]); }   // TRACE (eyes-only)
             }
 
             // 6 — BREACH (wave-defense §11): a LIVING attacker that reached the Capital's Radius this tick is
@@ -534,6 +600,7 @@ public static class BattleSim
                     alive[i] = false;
                     disp[i]  = UnitDisposition.Breached;
                     breaches++;
+                    rec.Breached(tick, i, capital, pos[i]);          // TRACE (eyes-only)
                 }
             }
 
@@ -558,15 +625,30 @@ public static class BattleSim
                 {
                     if (!alive[i]) continue;
                     var sp = stats[i].Spawn;
-                    if (sp is not null) RunSummoner(sp, team[i], pos[i], ref spawnCd[i], ref spawnedSoFar[i]);
+                    if (sp is not null)
+                    {
+                        int before = nextReserve;
+                        RunSummoner(sp, team[i], pos[i], ref spawnCd[i], ref spawnedSoFar[i]);
+                        rec.Spawned(tick, before, nextReserve, i, false, pos);   // TRACE (eyes-only)
+                    }
                 }
                 for (int s = 0; s < m; s++)
                 {
                     if (!sAlive[s]) continue;
                     var sp = sSpawn[s];
-                    if (sp is not null) RunSummoner(sp, sTeam[s], sPos[s], ref sSpawnCd[s], ref sSpawnedSoFar[s]);
+                    if (sp is not null)
+                    {
+                        int before = nextReserve;
+                        RunSummoner(sp, sTeam[s], sPos[s], ref sSpawnCd[s], ref sSpawnedSoFar[s]);
+                        rec.Spawned(tick, before, nextReserve, s, true, pos);    // TRACE (eyes-only)
+                    }
                 }
             }
+
+            // --- TRACE (eyes-only): the settled per-tick frame (frame index tick+1), captured AFTER the spawn
+            // phase and BEFORE the end-check (which only reads + breaks), so EVERY tick — including the terminal
+            // one — yields one frame over the present region [0, nextReserve).
+            rec.Frame(pos, hp, alive, team, extSlot, nextReserve, sHp, sAlive, m);
 
             // 7 — END CHECK (wave-defense §11): the battle resolves when the attacking wave is gone — no
             // living AttackerTeam units remain (each was Killed by the defense or Breached on reaching the
